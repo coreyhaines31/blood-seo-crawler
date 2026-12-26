@@ -1,0 +1,300 @@
+/// The crawl: fetch pages on one host breadth-first, check every link they make, then check the
+/// sitemap. Requests go through the `http.Client` service, one at a time.
+namespace seo_crawler
+
+/// Sent with every request so site owners can recognize the crawler in their logs.
+pub const USER_AGENT: str = "blood-seo-crawler/0.1 (+https://github.com/coreyhaines31/blood-seo-crawler)"
+
+/// Pages larger than this fail with a "body too large" error instead of filling memory.
+priv const MAX_BODY_BYTES: u64 = 5 * 1024 * 1024
+
+/// How many child sitemaps of a sitemap index are read.
+priv const MAX_CHILD_SITEMAPS: u64 = 20
+
+/// How many redirects are followed to reach the sitemap file itself.
+priv const MAX_SITEMAP_REDIRECTS: u64 = 3
+
+/// What to crawl and how far.
+pub struct Options {
+    /// An absolute `http` or `https` URL. Only pages on its host are crawled.
+    pub start: str,
+    /// The crawl stops after fetching this many pages on the host.
+    pub max_pages: u64 = 100,
+    /// Whether links to other hosts are requested to see if they work.
+    pub check_external: bool = true,
+    /// At most this many URLs listed in the sitemap are checked.
+    pub max_sitemap_urls: u64 = 500,
+    /// Limit for each phase of each request (connect, headers, body), in milliseconds.
+    pub timeout_ms: u64 = 10_000,
+}
+
+/// The outcome of requesting one URL.
+@derive(std.Json, Eq, Show)
+pub struct Fetch {
+    /// The HTTP status, or 0 when the request failed before a response arrived.
+    pub status: u16 = 0,
+    /// Why the request failed, when `status` is 0.
+    pub error: str = "",
+    /// The absolute `Location` of a redirect.
+    pub location: str = "",
+}
+
+/// One crawled page on the start host.
+@derive(std.Json)
+pub struct PageReport {
+    pub url: str,
+    pub status: u16,
+    pub error: str = "",
+    pub redirect_to: str = "",
+    /// Whether the response was a successful HTML page, the only kind whose fields are read.
+    pub is_html: bool = false,
+    pub title: str = "",
+    pub description: str = "",
+    pub canonical: str = "",
+    pub missing_title: bool = false,
+    pub missing_description: bool = false,
+    /// How many distinct crawlable links the page has.
+    pub links: u64 = 0,
+}
+
+/// A link target that answered 4xx or 5xx, failed, or redirected nowhere.
+@derive(std.Json)
+pub struct BrokenLink {
+    pub url: str,
+    pub status: u16,
+    pub error: str = "",
+    /// The crawled pages that link to `url` (or redirect to it), in the order they were found.
+    pub found_on: Vec<str>,
+}
+
+/// A URL listed in the sitemap that did not answer 2xx.
+@derive(std.Json)
+pub struct SitemapFailure {
+    pub url: str,
+    pub status: u16,
+    pub error: str = "",
+}
+
+/// What happened when the crawler read `/sitemap.xml`.
+@derive(std.Json)
+pub struct SitemapReport {
+    pub url: str = "",
+    /// Whether a sitemap was fetched and parsed.
+    pub found: bool = false,
+    pub status: u16 = 0,
+    /// Why the sitemap could not be read, if it exists but could not be.
+    pub error: str = "",
+    pub urls_listed: u64 = 0,
+    pub urls_checked: u64 = 0,
+    pub failing: Vec<SitemapFailure> = [],
+}
+
+/// Everything one crawl found.
+@derive(std.Json)
+pub struct Report {
+    pub start: str,
+    pub max_pages: u64,
+    pub pages: Vec<PageReport>,
+    pub broken_links: Vec<BrokenLink>,
+    /// Pages on the host that were linked but not fetched because the page limit was reached.
+    pub not_crawled: u64,
+    /// Links to other hosts that were found (and checked, unless that was turned off).
+    pub external_links: u64,
+    pub sitemap: SitemapReport,
+}
+
+/// A response with the parts the crawler reads.
+priv struct Fetched {
+    fetch: Fetch,
+    is_html: bool = false,
+    body: str = "",
+}
+
+/// Crawls the site at `opts.start` and checks its links and sitemap.
+pub fn crawl(opts: Options) -> Report needs { http.Client } {
+    let start = strip_fragment(opts.start.trim())
+    let site = host_of(start)
+    let queue: Vec<str> = [start.clone()]
+    let queued: Set<str> = Set.new()
+    let _ = queued.insert(start.clone())
+    let next: u64 = 0
+    let results: Map<str, Fetch> = Map.new()
+    let referrers: Map<str, Vec<str>> = Map.new()
+    let external: Vec<str> = []
+    let external_seen: Set<str> = Set.new()
+    let pages: Vec<PageReport> = []
+
+    while next < queue.len() && pages.len() < opts.max_pages {
+        let url = queue[next].clone()
+        next += 1
+        let got = request(url, false, opts.timeout_ms)
+        let page = PageReport {
+            url: url.clone(),
+            status: got.fetch.status,
+            error: got.fetch.error.clone(),
+            redirect_to: got.fetch.location.clone(),
+            is_html: got.is_html && is_success(got.fetch.status),
+        }
+        let targets: Vec<str> = []
+        if page.is_html {
+            let meta = parse_html(got.body)
+            page.missing_title = meta.title.is_empty()
+            page.missing_description = meta.description.is_empty()
+            page.title = meta.title
+            page.description = meta.description
+            page.canonical = meta.canonical
+            for href in meta.links {
+                if resolve_link(url, href) is .Some(t) { push_unique(mut targets, t) }
+            }
+            page.links = targets.len()
+        }
+        if !got.fetch.location.is_empty() { push_unique(mut targets, got.fetch.location.clone()) }
+        for t in targets {
+            referrers.push_entry(t.clone(), url.clone())
+            if host_of(t) == site {
+                if queued.insert(t.clone()) { queue.push(t.clone()) }
+            } else if external_seen.insert(t.clone()) {
+                external.push(t.clone())
+            }
+        }
+        results.insert(url, got.fetch)
+        pages.push(page)
+    }
+
+    if opts.check_external {
+        for t in external {
+            results.insert(t.clone(), check(t, opts.timeout_ms))
+        }
+    }
+
+    let broken: Vec<BrokenLink> = []
+    for target in referrers.keys_view() {
+        if results.get_view(target) is .Some(f) && is_broken(f) {
+            broken.push(BrokenLink {
+                url: target.clone(),
+                status: f.status,
+                error: f.error.clone(),
+                found_on: referrers.lookup(target) ?? [],
+            })
+        }
+    }
+
+    let sitemap = check_sitemap(start, opts, mut results)
+    Report {
+        start,
+        max_pages: opts.max_pages,
+        pages,
+        broken_links: broken,
+        not_crawled: queue.len() - next,
+        external_links: external.len(),
+        sitemap,
+    }
+}
+
+/// Whether `status` is 2xx.
+pub fn is_success(status: u16) -> bool {
+    status >= 200 && status < 300
+}
+
+/// Whether a link to a URL with this outcome is broken: the request failed, the server answered
+/// 4xx or 5xx, or it redirected without saying where. Redirects with a target are followed, not
+/// reported.
+pub fn is_broken(f: Fetch) -> bool {
+    if f.status == 0 || f.status >= 400 { return true }
+    f.status >= 300 && f.status < 400 && f.location.is_empty()
+}
+
+/// Adds `item` to `items` unless it is already there.
+priv fn push_unique(mut items: Vec<str>, move item: str) {
+    if !items.contains(item) { items.push(item) }
+}
+
+/// Checks a link the crawler will not parse: `HEAD`, then `GET` when the server refuses `HEAD`.
+priv fn check(url: str, timeout_ms: u64) -> Fetch needs { http.Client } {
+    let head = request(url, true, timeout_ms)
+    let s = head.fetch.status
+    if s == 405 || s == 501 || s == 0 { return request(url, false, timeout_ms).fetch }
+    head.fetch
+}
+
+/// Requests `url` once, without following redirects. Never fails: a failed request is a `Fetch`
+/// with status 0 and its error.
+priv fn request(url: str, head: bool, timeout_ms: u64) -> Fetched needs { http.Client } {
+    let req = new_request(url, head, timeout_ms) catch {
+        e => return Fetched { fetch: Fetch { error: "invalid request header: $e" } },
+    }
+    let resp = http.Client.execute(req) catch {
+        e => return Fetched { fetch: Fetch { error: e.describe() } },
+    }
+    let fetch = Fetch { status: resp.status }
+    if resp.status >= 300 && resp.status < 400 {
+        if resp.header("location") is .Some(loc) {
+            fetch.location = resolve_link(url, loc.trim()) ?? ""
+        }
+    }
+    let content_type = std.text.ascii_lower_str(resp.header("content-type") ?? "")
+    let is_html = content_type.contains("text/html") || content_type.contains("application/xhtml")
+    let body = if head { "" } else { std.text.from_utf8_lossy(resp.bytes()) }
+    Fetched { fetch, is_html, body }
+}
+
+/// A request for `url` with the crawler's limits and user agent.
+priv fn new_request(url: str, head: bool, timeout_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms * 3, idle_ms: timeout_ms }
+    let base = if head { http.ClientRequest.head(url) } else { http.ClientRequest.get(url) }
+    base.with_timeout(timeout).with_max_response_bytes(MAX_BODY_BYTES).with_header("user-agent", USER_AGENT)?
+}
+
+/// Reads `/sitemap.xml` (following a sitemap index one level down) and checks the URLs it lists,
+/// reusing what the crawl already learned about them.
+priv fn check_sitemap(start: str, opts: Options, mut results: Map<str, Fetch>) -> SitemapReport needs { http.Client } {
+    let .Some(url) = sitemap_url(start) else { return SitemapReport {} }
+    let report = SitemapReport { url: url.clone() }
+    let got = request(url, false, opts.timeout_ms)
+    let hops: u64 = 0
+    while hops < MAX_SITEMAP_REDIRECTS && !got.fetch.location.is_empty() {
+        got = request(got.fetch.location, false, opts.timeout_ms)
+        hops += 1
+    }
+    report.status = got.fetch.status
+    if got.fetch.status == 404 || got.fetch.status == 410 { return report }
+    if !is_success(got.fetch.status) {
+        report.error = if got.fetch.error.is_empty() { "sitemap answered ${got.fetch.status}" } else { got.fetch.error.clone() }
+        return report
+    }
+    let top = parse_sitemap(got.body) catch {
+        e => {
+            report.error = "sitemap is not valid XML: ${e}"
+            return report
+        },
+    }
+    report.found = true
+    let locs: Vec<str> = []
+    if top.is_index {
+        let children: u64 = 0
+        for child in top.locs {
+            if children >= MAX_CHILD_SITEMAPS { break }
+            children += 1
+            let sub = request(child, false, opts.timeout_ms)
+            let parsed: Option<Sitemap> = if is_success(sub.fetch.status) { (try parse_sitemap(sub.body)).ok() } else { .None }
+            if parsed is .Some(m) {
+                for loc in m.locs { locs.push(loc.clone()) }
+            } else {
+                report.failing.push(SitemapFailure { url: child.clone(), status: sub.fetch.status, error: "child sitemap could not be read" })
+            }
+        }
+    } else {
+        locs = top.locs
+    }
+    report.urls_listed = locs.len()
+    for loc in locs {
+        if report.urls_checked >= opts.max_sitemap_urls { break }
+        report.urls_checked += 1
+        let f: Fetch = match results.lookup(loc) { .Some(known) => known, .None => check(loc, opts.timeout_ms) }
+        if !is_success(f.status) {
+            report.failing.push(SitemapFailure { url: loc.clone(), status: f.status, error: f.error.clone() })
+        }
+        results.insert(loc.clone(), f)
+    }
+    report
+}
