@@ -1,0 +1,123 @@
+/// Turns a [[Report]] into the text people read or the JSON other tools read.
+namespace seo_crawler
+
+/// The report as indented JSON, ending with a newline.
+pub fn to_json(r: Report) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(r, std.json.PrettyOptions {}, mut out)
+    out.push_str("\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The report as plain text: pages, duplicate titles, broken links, sitemap, robots.txt, then a
+/// summary.
+pub fn to_text(r: Report) -> str {
+    let s = "SEO crawl of ${r.start}\n"
+    s.push("Crawled ${r.pages.len()} page(s), limit ${r.max_pages}.")
+    if r.not_crawled > 0 { s.push(" ${r.not_crawled} more linked page(s) were not crawled; raise --max-pages to include them.") }
+    s.push("\n\nPAGES\n")
+    for p in r.pages {
+        s.push("  ${status_label(p.status)}  ${p.url}")
+        if !p.redirect_to.is_empty() { s.push(" -> ${p.redirect_to}") }
+        s.push("\n")
+        if !p.error.is_empty() { s.push("       error: ${p.error}\n") }
+        if p.is_html {
+            s.push("       title: ${or_missing(p.title)}\n")
+            s.push("       description: ${or_missing(p.description)}\n")
+            if !p.canonical.is_empty() { s.push("       canonical: ${p.canonical}\n") }
+            if p.missing_h1 { s.push("       h1: MISSING\n") }
+        }
+        if p.noindex { s.push("       noindex: via ${p.noindex_via}\n") }
+    }
+
+    s.push("\nDUPLICATE TITLES (${r.duplicate_titles.len()})\n")
+    if r.duplicate_titles.is_empty() { s.push("  none\n") }
+    for d in r.duplicate_titles {
+        s.push("  \"${d.title}\" on ${d.urls.len()} pages\n")
+        for u in d.urls { s.push("       $u\n") }
+    }
+
+    s.push("\nBROKEN LINKS (${r.broken_links.len()})\n")
+    if r.broken_links.is_empty() { s.push("  none\n") }
+    for b in r.broken_links {
+        s.push("  ${status_label(b.status)}  ${b.url}\n")
+        if !b.error.is_empty() { s.push("       error: ${b.error}\n") }
+        for k in 0..b.found_on.len() {
+            let label = if k == 0 { "linked from:" } else { "            " }
+            s.push("       $label ${b.found_on[k]}\n")
+        }
+    }
+
+    s.push("\nSITEMAP\n")
+    let m = r.sitemap
+    if m.found {
+        s.push("  ${m.url}: ${m.urls_listed} URL(s) listed, ${m.urls_checked} checked, ${m.failing.len()} failing\n")
+        for f in m.failing {
+            s.push("  ${status_label(f.status)}  ${f.url}\n")
+            if !f.error.is_empty() { s.push("       error: ${f.error}\n") }
+        }
+    } else if !m.error.is_empty() {
+        s.push("  ${m.url}: could not be read: ${m.error}\n")
+    } else {
+        s.push("  none found at ${m.url}\n")
+    }
+
+    s.push("\nROBOTS.TXT\n")
+    let rb = r.robots
+    if rb.found {
+        s.push("  ${rb.url}: ${rb.rules} rule(s) apply to $ROBOTS_AGENT\n")
+    } else if !rb.error.is_empty() {
+        s.push("  ${rb.url}: ${rb.error}\n")
+    } else {
+        s.push("  none found at ${rb.url}, so every path is allowed\n")
+    }
+    s.push("  ${r.blocked.len()} URL(s) not requested because robots.txt disallows them\n")
+    for b in r.blocked {
+        s.push("  ---  ${b.url}\n")
+        for k in 0..b.found_on.len() {
+            let label = if k == 0 { "found on:" } else { "         " }
+            s.push("       $label ${b.found_on[k]}\n")
+        }
+    }
+
+    let no_title: u64 = 0
+    let no_description: u64 = 0
+    let no_h1: u64 = 0
+    let noindex: u64 = 0
+    for p in r.pages {
+        if p.missing_title { no_title += 1 }
+        if p.missing_description { no_description += 1 }
+        if p.missing_h1 { no_h1 += 1 }
+        if p.noindex { noindex += 1 }
+    }
+    s.push("\nSUMMARY\n")
+    s.push("  pages crawled:        ${r.pages.len()}\n")
+    s.push("  missing title:        $no_title\n")
+    s.push("  missing description:  $no_description\n")
+    s.push("  missing h1:           $no_h1\n")
+    s.push("  noindex pages:        $noindex\n")
+    s.push("  duplicate titles:     ${r.duplicate_titles.len()}\n")
+    s.push("  broken links:         ${r.broken_links.len()}\n")
+    s.push("  failing sitemap URLs: ${m.failing.len()}\n")
+    s.push("  robots.txt blocked:   ${r.blocked.len()}\n")
+    s
+}
+
+/// 0 when nothing is broken, 1 when there are broken links or failing sitemap URLs, or a crawled
+/// page failed (which covers a start page that nothing links to).
+pub fn exit_status(r: Report) -> u8 {
+    for p in r.pages {
+        if is_broken(Fetch { status: p.status, error: p.error.clone(), location: p.redirect_to.clone() }) { return 1 }
+    }
+    if r.broken_links.is_empty() && r.sitemap.failing.is_empty() { 0 } else { 1 }
+}
+
+/// A three-character status column: the code, or `ERR` when no response arrived.
+priv fn status_label(status: u16) -> str {
+    if status == 0 { "ERR" } else { "$status" }
+}
+
+/// `value`, or `MISSING` when it is empty.
+priv fn or_missing(value: str) -> str {
+    if value.is_empty() { "MISSING" } else { value.clone() }
+}

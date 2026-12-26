@@ -1,0 +1,41 @@
+/// URL rules for the crawl: which links count, what "the same host" means, and where the sitemap is.
+namespace seo_crawler
+
+/// Resolves `href`, found on the page at `base`, to an absolute `http` or `https` URL without its
+/// `#fragment`. Answers `.None` for links the crawler does not check: in-page anchors, `mailto:`,
+/// `tel:`, `javascript:` and other non-web schemes, and references that do not parse.
+pub fn resolve_link(base: str, href: str) -> Option<str> {
+    if href.starts_with("#") { return .None }
+    let url = std.url.resolve(base, href) catch {
+        std.Malformed { .. } => return .None,
+    }
+    if url.scheme != "http" && url.scheme != "https" { return .None }
+    if url.host.is_empty() { return .None }
+    .Some(strip_fragment(url.href()))
+}
+
+/// `url` up to its first `#`.
+pub fn strip_fragment(url: str) -> str {
+    let at = url.find("#") ?? url.len()
+    url[..at].clone()
+}
+
+/// The host and port of an absolute URL, such as `example.com` or `localhost:8080`. Scheme is left
+/// out, so `http://example.com/` and `https://example.com/` share a host. Empty if `url` does not
+/// parse.
+pub fn host_of(url: str) -> str {
+    let parsed = std.url.parse(url) catch {
+        std.Malformed { .. } => return "",
+    }
+    if parsed.port is .Some(p) { "${parsed.host}:$p" } else { parsed.host.clone() }
+}
+
+/// The `/robots.txt` URL at the root of `url`'s site.
+pub fn robots_url(url: str) -> Option<str> {
+    resolve_link(url, "/robots.txt")
+}
+
+/// The `/sitemap.xml` URL at the root of `start`'s site.
+pub fn sitemap_url(start: str) -> Option<str> {
+    resolve_link(start, "/sitemap.xml")
+}

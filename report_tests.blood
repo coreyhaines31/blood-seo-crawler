@@ -1,0 +1,96 @@
+namespace seo_crawler
+
+/// A small report with one of each kind of finding.
+priv fn sample() -> Report {
+    Report {
+        start: "https://example.com/",
+        max_pages: 2,
+        pages: [
+            PageReport { url: "https://example.com/", status: 200, is_html: true, title: "Home", description: "", missing_description: true, missing_h1: true, noindex: true, noindex_via: "robots meta", links: 3 },
+            PageReport { url: "https://example.com/old", status: 301, redirect_to: "https://example.com/new" },
+        ],
+        duplicate_titles: [DuplicateTitle { title: "Home", urls: ["https://example.com/", "https://example.com/home"] }],
+        broken_links: [
+            BrokenLink { url: "https://partner.example/gone", status: 0, error: "connection refused", found_on: ["https://example.com/", "https://example.com/old"] },
+        ],
+        not_crawled: 5,
+        external_links: 1,
+        sitemap: SitemapReport {
+            url: "https://example.com/sitemap.xml",
+            found: true,
+            status: 200,
+            urls_listed: 2,
+            urls_checked: 2,
+            failing: [SitemapFailure { url: "https://example.com/retired", status: 410 }],
+        },
+        robots: RobotsReport { url: "https://example.com/robots.txt", found: true, status: 200, rules: 2 },
+        blocked: [BlockedUrl { url: "https://example.com/admin", found_on: ["https://example.com/", "https://example.com/sitemap.xml"] }],
+    }
+}
+
+test "the text report lists pages, broken links, the sitemap and a summary" {
+    let text = to_text(sample())
+    assert text.contains("Crawled 2 page(s), limit 2. 5 more linked page(s) were not crawled")
+    assert text.contains("  200  https://example.com/\n       title: Home\n       description: MISSING\n       h1: MISSING\n       noindex: via robots meta\n")
+    assert text.contains("  301  https://example.com/old -> https://example.com/new\n")
+    assert text.contains("  ERR  https://partner.example/gone\n       error: connection refused\n")
+    assert text.contains("       linked from: https://example.com/\n                    https://example.com/old\n")
+    assert text.contains("https://example.com/sitemap.xml: 2 URL(s) listed, 2 checked, 1 failing\n  410  https://example.com/retired\n")
+    assert text.contains("  missing title:        0\n  missing description:  1\n  missing h1:           1\n  noindex pages:        1\n  duplicate titles:     1\n  broken links:         1\n")
+}
+
+test "the text report lists what robots.txt blocked and where it was found" {
+    let text = to_text(sample())
+    assert text.contains("ROBOTS.TXT\n  https://example.com/robots.txt: 2 rule(s) apply to blood-seo-crawler\n")
+    assert text.contains("  1 URL(s) not requested because robots.txt disallows them\n  ---  https://example.com/admin\n")
+    assert text.contains("       found on: https://example.com/\n                 https://example.com/sitemap.xml\n")
+    assert text.contains("  robots.txt blocked:   1\n")
+}
+
+test "the text report lists duplicate titles with their pages" {
+    let text = to_text(sample())
+    assert text.contains("DUPLICATE TITLES (1)\n  \"Home\" on 2 pages\n       https://example.com/\n       https://example.com/home\n")
+    assert text.contains("  duplicate titles:     1\n")
+    let r = sample()
+    r.duplicate_titles = []
+    assert to_text(r).contains("DUPLICATE TITLES (0)\n  none\n")
+
+    let r = sample()
+    r.blocked = []
+    r.robots = RobotsReport { url: "https://example.com/robots.txt", status: 404 }
+    assert to_text(r).contains("  none found at https://example.com/robots.txt, so every path is allowed\n  0 URL(s) not requested")
+    r.robots.error = "robots.txt answered 503, so every path is treated as disallowed"
+    assert to_text(r).contains("  https://example.com/robots.txt: robots.txt answered 503")
+}
+
+test "a site without a sitemap says so" {
+    let r = sample()
+    r.sitemap = SitemapReport { url: "https://example.com/sitemap.xml", status: 404 }
+    assert to_text(r).contains("  none found at https://example.com/sitemap.xml\n")
+    r.sitemap.error = "sitemap is not valid XML"
+    assert to_text(r).contains("could not be read: sitemap is not valid XML")
+}
+
+test "the JSON report round-trips every finding" {
+    let json = to_json(sample())
+    assert json.ends_with("}\n")
+    let back = std.json.decode<Report>(json)?
+    assert back.pages.len() == 2 && back.pages[0].missing_description && back.pages[0].missing_h1
+    assert back.pages[0].noindex && back.pages[0].noindex_via == "robots meta" && back.pages[1].redirect_to == "https://example.com/new"
+    assert back.broken_links[0].found_on == ["https://example.com/", "https://example.com/old"]
+    assert back.sitemap.failing[0].status == 410 && back.not_crawled == 5
+    assert back.robots.found && back.robots.rules == 2
+    assert back.duplicate_titles[0].urls.len() == 2
+    assert back.blocked[0].url == "https://example.com/admin" && back.blocked[0].found_on.len() == 2
+}
+
+test "the exit status is 1 only when something is broken" {
+    assert exit_status(sample()) == 1
+    let clean = sample()
+    clean.broken_links = []
+    clean.sitemap.failing = []
+    assert exit_status(clean) == 0
+    let unreachable = clean
+    unreachable.pages = [PageReport { url: "https://example.com/", status: 0, error: "connection refused" }]
+    assert exit_status(unreachable) == 1
+}

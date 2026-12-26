@@ -1,0 +1,149 @@
+/// Reads robots.txt (RFC 9309, https://www.rfc-editor.org/rfc/rfc9309) and answers whether the
+/// crawler may fetch a URL.
+namespace seo_crawler
+
+/// The name the crawler looks for in `User-agent` lines: the product token of [[USER_AGENT]].
+pub const ROBOTS_AGENT: str = "blood-seo-crawler"
+
+/// One `Allow` or `Disallow` line.
+pub struct RobotsRule {
+    pub allow: bool,
+    /// The path pattern, which may use `*` for any run of characters and end with `$`.
+    pub pattern: str,
+}
+
+/// The robots.txt rules that apply to the crawler. No rules means everything is allowed.
+pub struct Robots {
+    pub rules: Vec<RobotsRule> = [],
+}
+
+/// Rules that disallow every path, for a site whose robots.txt could not be read (RFC 9309 2.3.1.4).
+pub fn Robots.disallow_all() -> Robots {
+    Robots { rules: [RobotsRule { allow: false, pattern: "/" }] }
+}
+
+/// The rules in `src` for the crawler named `agent` (lowercase). Groups naming `agent` are combined
+/// and win; without one, groups for `*` apply. `User-agent: blood-seo-crawler/0.1` names `agent` too.
+pub fn parse_robots(src: str, agent: str) -> Robots {
+    let mine: Vec<RobotsRule> = []
+    let star: Vec<RobotsRule> = []
+    let named = false
+    let in_mine = false
+    let in_star = false
+    // Consecutive User-agent lines start one group; a rule line ends the list of agents.
+    let reading_agents = false
+    for raw in src.lines() {
+        let line = raw[..(raw.find("#") ?? raw.len())].trim()
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let key = std.text.ascii_lower_str(line[..colon].trim())
+        let value = line[colon + 1..].trim()
+        if key == "user-agent" {
+            if !reading_agents {
+                in_mine = false
+                in_star = false
+            }
+            reading_agents = true
+            let name = std.text.ascii_lower_str(value)
+            let token = name[..(name.find("/") ?? name.len())].trim()
+            if token == agent {
+                in_mine = true
+                named = true
+            } else if token == "*" {
+                in_star = true
+            }
+            continue
+        }
+        reading_agents = false
+        if key != "allow" && key != "disallow" { continue }
+        // An empty `Disallow:` allows everything, which is what having no rule means.
+        if value.is_empty() { continue }
+        let rule = RobotsRule { allow: key == "allow", pattern: value }
+        if in_mine { mine.push(rule.clone()) }
+        if in_star { star.push(rule) }
+    }
+    Robots { rules: if named { mine } else { star } }
+}
+
+/// Whether the crawler may fetch `url`. The rule with the longest matching pattern decides, and
+/// `Allow` wins a tie. `/robots.txt` itself is always allowed.
+pub fn Robots.allows(r: Robots, url: str) -> bool {
+    let parsed = std.url.parse(url) catch {
+        std.Malformed { .. } => return true,
+    }
+    let target = parsed.path.clone()
+    if parsed.query is .Some(q) { target.push("?$q") }
+    if target == "/robots.txt" { return true }
+    let found = false
+    let best: u64 = 0
+    let allowed = true
+    for rule in r.rules {
+        if !pattern_matches(rule.pattern, target) { continue }
+        let n = rule.pattern.len()
+        if !found || n > best || (n == best && rule.allow) {
+            found = true
+            best = n
+            allowed = rule.allow
+        }
+    }
+    allowed
+}
+
+/// Whether a comma-separated list of robots directives, such as `noindex, follow`, contains
+/// `noindex` or `none`.
+pub fn has_noindex(directives: str) -> bool {
+    for part in std.text.ascii_lower_str(directives).split(",") {
+        let d = part.trim()
+        if d == "noindex" || d == "none" { return true }
+    }
+    false
+}
+
+/// Whether any `X-Robots-Tag` header value marks the response noindex for the crawler named
+/// `agent`. A value such as `googlebot: noindex` applies only to the agent it names.
+pub fn header_noindex(values: Vec<str>, agent: str) -> bool {
+    for raw in values {
+        let value = std.text.ascii_lower_str(raw)
+        let colon = value.find(":") ?? value.len()
+        let prefix = value[..colon].trim()
+        // `unavailable_after: date` and `max-snippet: 0` are directives, not agent names.
+        let is_directive = prefix == "unavailable_after" || prefix.starts_with("max-")
+        let names_agent = colon < value.len() && !prefix.is_empty() && !prefix.contains(",") && !is_directive
+        if names_agent {
+            if prefix == agent && has_noindex(value[colon + 1..]) { return true }
+        } else if has_noindex(value) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `pattern` matches the start of `path`, where `*` matches any run of bytes and a final
+/// `$` makes the pattern match the whole path.
+priv fn pattern_matches(pattern: str, path: str) -> bool {
+    let anchored = pattern.ends_with("$")
+    let p_len = if anchored { pattern.len() - 1 } else { pattern.len() }
+    let pi: u64 = 0
+    let si: u64 = 0
+    // The `*` to retry from, and how much of `path` it currently swallows up to.
+    let star = std.u64.MAX
+    let mark: u64 = 0
+    loop {
+        if pi < p_len && pattern.byte(pi) == '*' {
+            star = pi
+            mark = si
+            pi += 1
+            continue
+        }
+        if pi == p_len && (!anchored || si == path.len()) { return true }
+        if pi < p_len && si < path.len() && pattern.byte(pi) == path.byte(si) {
+            pi += 1
+            si += 1
+            continue
+        }
+        if star == std.u64.MAX || mark >= path.len() { return false }
+        mark += 1
+        si = mark
+        pi = star + 1
+    }
+}

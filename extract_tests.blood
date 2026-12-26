@@ -1,0 +1,70 @@
+namespace seo_crawler
+
+test "reads title, description, canonical and links from a typical page" {
+    let page = parse_html("""
+        <!doctype html>
+        <html><head>
+          <TITLE>  Pricing &amp;
+            Plans </TITLE>
+          <meta content='Simple &quot;fair&quot; pricing' NAME="Description">
+          <link href="https://example.com/pricing" rel="alternate canonical">
+        </head><body>
+          <a class="nav" href="/about">About</a>
+          <A HREF=/contact>Contact</A>
+          <a href="/docs?a=1&amp;b=2" title="x > y">Docs</a>
+        </body></html>
+        """)
+    assert page.title == "Pricing & Plans"
+    assert page.description == "Simple \"fair\" pricing"
+    assert page.canonical == "https://example.com/pricing"
+    assert page.links == ["/about", "/contact", "/docs?a=1&b=2"]
+}
+
+test "ignores links inside comments, scripts and styles" {
+    let page = parse_html("""
+        <!-- <a href="/commented">old</a> <title>Old</title> -->
+        <script>var s = '<a href="/from-script">'; if (a < b) {}</script>
+        <style>a[href="/from-style"] { color: red }</style>
+        <a href="/real">Real</a>
+        """)
+    assert page.links == ["/real"]
+    assert page.title == ""
+}
+
+test "missing fields stay empty and the first title and description win" {
+    let page = parse_html("""
+        <title></title><title>Second</title>
+        <meta name="description" content="">
+        <meta name="description" content="Later">
+        <link rel="stylesheet" href="/site.css">
+        <a name="anchor-only">no href</a><a href="">empty</a><a href="  /spaced  ">s</a>
+        """)
+    assert page.title == ""
+    assert page.description == ""
+    assert page.canonical == ""
+    assert page.links == ["/spaced"]
+}
+
+test "survives truncated markup" {
+    let page = parse_html("<title>Cut off")
+    assert page.title == "Cut off"
+    let open_tag = parse_html("<a href=\"/x")
+    assert open_tag.links == ["/x"]
+    assert parse_html("<").links.is_empty()
+    assert parse_html("<!-- never closed <a href=\"/x\">").links.is_empty()
+}
+
+test "finds an h1 anywhere in the body, but not in comments or scripts" {
+    assert parse_html("<body><header><H1 class=\"hero\">Hi</H1></header></body>").has_h1
+    assert !parse_html("<h2>Only h2</h2><!-- <h1>old</h1> --><script>'<h1>'</script><h10>").has_h1
+}
+
+test "robots meta tags that say noindex or none mark the page noindex" {
+    assert parse_html("<meta name=\"robots\" content=\"index, NoIndex , follow\">").noindex
+    assert parse_html("<meta name=ROBOTS content=none>").noindex
+    assert parse_html("<meta name=\"blood-seo-crawler\" content=\"noindex\">").noindex
+    // Tags for other crawlers, other directives and other meta names do not count.
+    assert !parse_html("<meta name=\"googlebot\" content=\"noindex\">").noindex
+    assert !parse_html("<meta name=\"robots\" content=\"nofollow, noarchive\">").noindex
+    assert !parse_html("<meta name=\"description\" content=\"noindex\">").noindex
+}

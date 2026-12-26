@@ -1,0 +1,226 @@
+/// Reads the SEO fields and links out of one HTML page.
+///
+/// This is a tag scanner, not a full HTML parser: it finds `<title>`, `<meta name="description">`,
+/// `<meta name="robots">`, `<link rel="canonical">`, `<h1>` and `<a href>` the way browsers tokenize
+/// them, skips comments, `<script>` and `<style>` bodies, and ignores everything else.
+namespace seo_crawler
+
+/// What the crawler reads from one HTML page. Empty strings mean the page did not have the field.
+pub struct PageMeta {
+    pub title: str = "",
+    pub description: str = "",
+    pub canonical: str = "",
+    /// Whether the page has an `<h1>` element.
+    pub has_h1: bool = false,
+    /// Whether a `<meta name="robots">` (or one named for the crawler) says `noindex` or `none`.
+    pub noindex: bool = false,
+    /// `href` values of `<a>` elements in document order, entity-decoded and not yet resolved.
+    pub links: Vec<str> = [],
+}
+
+/// One attribute of a tag: the name lowercased, the value entity-decoded.
+priv struct Attr {
+    name: str,
+    value: str,
+}
+
+/// Extracts the title, meta description, canonical URL and links from `src`.
+pub fn parse_html(src: str) -> PageMeta {
+    // ASCII lowercasing keeps byte offsets, so `low` finds tags and `src` supplies values.
+    let low = std.text.ascii_lower_str(src)
+    let meta = PageMeta {}
+    let seen_title = false
+    let seen_description = false
+    let seen_canonical = false
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        if low.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        if starts_at(low, i, "<!--") {
+            i = after(low, "-->", i + 4)
+            continue
+        }
+        let name_end = scan_name(low, i + 1)
+        if name_end == i + 1 {
+            i += 1
+            continue
+        }
+        let name: view str = low[i + 1..name_end]
+        let tag_end = tag_close(low, name_end)
+        if name == "script" || name == "style" {
+            i = after(low, "</$name", tag_end)
+            continue
+        }
+        if name == "title" {
+            let text_end = low.find_from("</title", tag_end) ?? n
+            if !seen_title && tag_end < text_end {
+                meta.title = clean_text(src[tag_end + 1..text_end])
+                seen_title = true
+            }
+            i = text_end
+            continue
+        }
+        if name == "h1" { meta.has_h1 = true }
+        if name == "a" || name == "meta" || name == "link" {
+            let attrs = parse_attrs(src, low, name_end, tag_end)
+            if name == "a" {
+                if attr_value(attrs, "href") is .Some(href) {
+                    let h = href.trim()
+                    if !h.is_empty() { meta.links.push(h) }
+                }
+            } else if name == "meta" {
+                let meta_name = std.text.ascii_lower_str((attr_value(attrs, "name") ?? "").trim())
+                if meta_name == "description" && !seen_description {
+                    meta.description = clean_text(attr_value(attrs, "content") ?? "")
+                    seen_description = true
+                }
+                if (meta_name == "robots" || meta_name == ROBOTS_AGENT) && has_noindex(attr_value(attrs, "content") ?? "") {
+                    meta.noindex = true
+                }
+            } else if !seen_canonical && has_token(attr_value(attrs, "rel") ?? "", "canonical") {
+                if attr_value(attrs, "href") is .Some(href) {
+                    meta.canonical = href.trim()
+                    seen_canonical = true
+                }
+            }
+        }
+        i = tag_end + 1
+    }
+    meta
+}
+
+/// Whether `s` has `prefix` starting at byte `at`.
+priv fn starts_at(s: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > s.len() { return false }
+    for k in 0..prefix.len() {
+        if s.byte(at + k) != prefix.byte(k) { return false }
+    }
+    true
+}
+
+/// The offset just past the next `needle` at or after `from`, or the end of `s`.
+priv fn after(s: str, needle: str, from: u64) -> u64 {
+    if from >= s.len() { return s.len() }
+    let at = s.find_from(needle, from) ?? s.len()
+    std.num.min(at + needle.len(), s.len())
+}
+
+/// The end of a tag name that starts at `from`: ASCII letters and digits only.
+priv fn scan_name(s: str, from: u64) -> u64 {
+    let j = from
+    while j < s.len() && std.text.is_ascii_alnum(s.byte(j)) {
+        j += 1
+    }
+    if j == from || !std.text.is_ascii_alpha(s.byte(from)) { return from }
+    j
+}
+
+/// The offset of the `>` that closes the tag, skipping `>` inside quoted values. The end of `s` if
+/// the tag never closes.
+priv fn tag_close(s: str, from: u64) -> u64 {
+    let quote: u8 = 0
+    let j = from
+    while j < s.len() {
+        let c = s.byte(j)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return j
+        }
+        j += 1
+    }
+    s.len()
+}
+
+/// Whether `c` separates attributes.
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+/// Reads the attributes between the tag name (ending at `from`) and the closing `>` at `end`.
+priv fn parse_attrs(src: str, low: str, from: u64, end: u64) -> Vec<Attr> {
+    let attrs: Vec<Attr> = []
+    let j = from
+    while j < end {
+        let c = low.byte(j)
+        if is_space(c) || c == '/' {
+            j += 1
+            continue
+        }
+        let name_start = j
+        while j < end && !is_space(low.byte(j)) && low.byte(j) != '=' && low.byte(j) != '/' {
+            j += 1
+        }
+        let name = low[name_start..j].clone()
+        while j < end && is_space(low.byte(j)) {
+            j += 1
+        }
+        if j >= end || low.byte(j) != '=' {
+            attrs.push(Attr { name, value: "" })
+            continue
+        }
+        j += 1
+        while j < end && is_space(low.byte(j)) {
+            j += 1
+        }
+        let value_start = j
+        let value_end = j
+        if j < end && (low.byte(j) == '"' || low.byte(j) == '\'') {
+            let q = low.byte(j)
+            value_start = j + 1
+            value_end = value_start
+            while value_end < end && low.byte(value_end) != q {
+                value_end += 1
+            }
+            j = std.num.min(value_end + 1, end)
+        } else {
+            while value_end < end && !is_space(low.byte(value_end)) {
+                value_end += 1
+            }
+            j = value_end
+        }
+        let raw = src[value_start..value_end].clone()
+        attrs.push(Attr { name, value: html.decode_entities_in(raw, .Attribute) })
+    }
+    attrs
+}
+
+/// The value of the first attribute called `name`.
+priv fn attr_value(attrs: Vec<Attr>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// Whether the space-separated list `list` contains `token`, ignoring ASCII case.
+priv fn has_token(list: str, token: str) -> bool {
+    for part in std.text.ascii_lower_str(list).split(" ") {
+        if part.trim() == token { return true }
+    }
+    false
+}
+
+/// Decodes entities and collapses runs of whitespace into single spaces.
+priv fn clean_text(raw: str) -> str {
+    std.text.join(split_ws(html.decode_entities(raw)), " ")
+}
+
+/// Splits `s` on ASCII whitespace, dropping empty pieces.
+priv fn split_ws(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for k in 0..s.len() {
+        if is_space(s.byte(k)) {
+            if k > start { words.push(s[start..k].clone()) }
+            start = k + 1
+        }
+    }
+    if s.len() > start { words.push(s[start..].clone()) }
+    words
+}

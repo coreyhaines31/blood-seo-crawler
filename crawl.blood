@@ -1,0 +1,470 @@
+/// The crawl: fetch pages on one host breadth-first, check every link they make, then check the
+/// sitemap. Requests go through the `http.Client` service, one at a time, and never ask for a URL
+/// that its host's robots.txt disallows.
+namespace seo_crawler
+
+/// Sent with every request so site owners can recognize the crawler in their logs.
+pub const USER_AGENT: str = "blood-seo-crawler/0.1 (+https://github.com/coreyhaines31/blood-seo-crawler)"
+
+/// Pages larger than this fail with a "body too large" error instead of filling memory.
+priv const MAX_BODY_BYTES: u64 = 5 * 1024 * 1024
+
+/// How many child sitemaps of a sitemap index are read.
+priv const MAX_CHILD_SITEMAPS: u64 = 20
+
+/// How many redirects are followed to reach the sitemap file itself.
+priv const MAX_SITEMAP_REDIRECTS: u64 = 3
+
+/// How many redirects are followed to reach robots.txt (RFC 9309 asks for at least five).
+priv const MAX_ROBOTS_REDIRECTS: u64 = 5
+
+/// What to crawl and how far.
+pub struct Options {
+    /// An absolute `http` or `https` URL. Only pages on its host are crawled.
+    pub start: str,
+    /// The crawl stops after fetching this many pages on the host.
+    pub max_pages: u64 = 100,
+    /// Whether links to other hosts are requested to see if they work.
+    pub check_external: bool = true,
+    /// At most this many URLs listed in the sitemap are checked.
+    pub max_sitemap_urls: u64 = 500,
+    /// Limit for each phase of each request (connect, headers, body), in milliseconds.
+    pub timeout_ms: u64 = 10_000,
+}
+
+/// The outcome of requesting one URL.
+@derive(std.Json, Eq, Show)
+pub struct Fetch {
+    /// The HTTP status, or 0 when the request failed before a response arrived.
+    pub status: u16 = 0,
+    /// Why the request failed, when `status` is 0.
+    pub error: str = "",
+    /// The absolute `Location` of a redirect.
+    pub location: str = "",
+}
+
+/// One crawled page on the start host.
+@derive(std.Json)
+pub struct PageReport {
+    pub url: str,
+    pub status: u16,
+    pub error: str = "",
+    pub redirect_to: str = "",
+    /// Whether the response was a successful HTML page, the only kind whose fields are read.
+    pub is_html: bool = false,
+    pub title: str = "",
+    pub description: str = "",
+    pub canonical: str = "",
+    pub missing_title: bool = false,
+    pub missing_description: bool = false,
+    /// Whether a successful HTML page has no `<h1>`.
+    pub missing_h1: bool = false,
+    /// Whether a successful page asks search engines not to index it.
+    pub noindex: bool = false,
+    /// Where `noindex` came from: `robots meta`, `X-Robots-Tag`, or both joined by `and`.
+    pub noindex_via: str = "",
+    /// How many distinct crawlable links the page has.
+    pub links: u64 = 0,
+}
+
+/// A link target that answered 4xx or 5xx, failed, or redirected nowhere.
+@derive(std.Json)
+pub struct BrokenLink {
+    pub url: str,
+    pub status: u16,
+    pub error: str = "",
+    /// The crawled pages that link to `url` (or redirect to it), in the order they were found.
+    pub found_on: Vec<str>,
+}
+
+/// A URL listed in the sitemap that did not answer 2xx.
+@derive(std.Json)
+pub struct SitemapFailure {
+    pub url: str,
+    pub status: u16,
+    pub error: str = "",
+}
+
+/// What happened when the crawler read `/sitemap.xml`.
+@derive(std.Json)
+pub struct SitemapReport {
+    pub url: str = "",
+    /// Whether a sitemap was fetched and parsed.
+    pub found: bool = false,
+    pub status: u16 = 0,
+    /// Why the sitemap could not be read, if it exists but could not be.
+    pub error: str = "",
+    pub urls_listed: u64 = 0,
+    pub urls_checked: u64 = 0,
+    pub failing: Vec<SitemapFailure> = [],
+}
+
+/// A title that more than one crawled page uses.
+@derive(std.Json)
+pub struct DuplicateTitle {
+    pub title: str,
+    /// The pages with this title, in the order they were crawled.
+    pub urls: Vec<str>,
+}
+
+/// What happened when the crawler read the start host's `/robots.txt`.
+@derive(std.Json)
+pub struct RobotsReport {
+    pub url: str = "",
+    /// Whether a robots.txt was fetched and read.
+    pub found: bool = false,
+    pub status: u16 = 0,
+    /// Why robots.txt could not be read, when that changed what the crawler may fetch.
+    pub error: str = "",
+    /// How many `Allow` and `Disallow` lines apply to the crawler.
+    pub rules: u64 = 0,
+}
+
+/// A URL the crawler did not request because robots.txt disallows it.
+@derive(std.Json)
+pub struct BlockedUrl {
+    pub url: str,
+    /// The crawled pages that link to `url`, and the sitemap when it lists `url`.
+    pub found_on: Vec<str>,
+}
+
+/// Everything one crawl found.
+@derive(std.Json)
+pub struct Report {
+    pub start: str,
+    pub max_pages: u64,
+    pub pages: Vec<PageReport>,
+    /// Titles shared by two or more successful HTML pages, in the order first crawled.
+    pub duplicate_titles: Vec<DuplicateTitle> = [],
+    pub broken_links: Vec<BrokenLink>,
+    /// Pages on the host that were linked but not fetched because the page limit was reached.
+    pub not_crawled: u64,
+    /// Links to other hosts that were found (and checked, unless that was turned off).
+    pub external_links: u64,
+    pub sitemap: SitemapReport,
+    pub robots: RobotsReport = RobotsReport {},
+    /// URLs on any host that robots.txt kept the crawler from requesting, in the order found.
+    pub blocked: Vec<BlockedUrl> = [],
+}
+
+/// A response with the parts the crawler reads.
+priv struct Fetched {
+    fetch: Fetch,
+    is_html: bool = false,
+    body: str = "",
+    /// Every `X-Robots-Tag` header value.
+    x_robots: Vec<str> = [],
+}
+
+/// What one host's robots.txt allows.
+priv struct HostRules {
+    robots: Robots = Robots {},
+    report: RobotsReport = RobotsReport {},
+    /// When robots.txt could not be fetched at all, the failure every URL on the host gets instead
+    /// of a request. Empty `error` when the host answered.
+    unreachable: Fetch = Fetch {},
+}
+
+/// Crawls the site at `opts.start` and checks its links and sitemap.
+pub fn crawl(opts: Options) -> Report needs { http.Client } {
+    let start = strip_fragment(opts.start.trim())
+    let site = host_of(start)
+    // The rules for each host asked about so far, keyed by `host_of`.
+    let hosts: Map<str, HostRules> = Map.new()
+    let blocked: Vec<str> = []
+    let queue: Vec<str> = []
+    let queued: Set<str> = Set.new()
+    let _ = queued.insert(start.clone())
+    if may_fetch(start, mut hosts, opts.timeout_ms) { queue.push(start.clone()) } else { blocked.push(start.clone()) }
+    let next: u64 = 0
+    let results: Map<str, Fetch> = Map.new()
+    let referrers: Map<str, Vec<str>> = Map.new()
+    let external: Vec<str> = []
+    let external_seen: Set<str> = Set.new()
+    let pages: Vec<PageReport> = []
+
+    while next < queue.len() && pages.len() < opts.max_pages {
+        let url = queue[next].clone()
+        next += 1
+        let got = fetch(url, false, mut hosts, opts.timeout_ms)
+        let page = PageReport {
+            url: url.clone(),
+            status: got.fetch.status,
+            error: got.fetch.error.clone(),
+            redirect_to: got.fetch.location.clone(),
+            is_html: got.is_html && is_success(got.fetch.status),
+        }
+        let targets: Vec<str> = []
+        let via: Vec<str> = []
+        if page.is_html {
+            let meta = parse_html(got.body)
+            page.missing_title = meta.title.is_empty()
+            page.missing_description = meta.description.is_empty()
+            page.missing_h1 = !meta.has_h1
+            if meta.noindex { via.push("robots meta") }
+            page.title = meta.title
+            page.description = meta.description
+            page.canonical = meta.canonical
+            for href in meta.links {
+                if resolve_link(url, href) is .Some(t) { push_unique(mut targets, t) }
+            }
+            page.links = targets.len()
+        }
+        if is_success(got.fetch.status) && header_noindex(got.x_robots, ROBOTS_AGENT) { via.push("X-Robots-Tag") }
+        page.noindex = !via.is_empty()
+        page.noindex_via = std.text.join(via, " and ")
+        if !got.fetch.location.is_empty() { push_unique(mut targets, got.fetch.location.clone()) }
+        for t in targets {
+            referrers.push_entry(t.clone(), url.clone())
+            if host_of(t) == site {
+                if queued.insert(t.clone()) {
+                    if may_fetch(t, mut hosts, opts.timeout_ms) { queue.push(t.clone()) } else { blocked.push(t.clone()) }
+                }
+            } else if external_seen.insert(t.clone()) {
+                external.push(t.clone())
+            }
+        }
+        results.insert(url, got.fetch)
+        pages.push(page)
+    }
+
+    if opts.check_external {
+        for t in external {
+            if may_fetch(t, mut hosts, opts.timeout_ms) {
+                results.insert(t.clone(), fetch(t, true, mut hosts, opts.timeout_ms).fetch.clone())
+            } else {
+                blocked.push(t.clone())
+            }
+        }
+    }
+
+    let broken: Vec<BrokenLink> = []
+    for target in referrers.keys_view() {
+        if results.get_view(target) is .Some(f) && is_broken(f) {
+            broken.push(BrokenLink {
+                url: target.clone(),
+                status: f.status,
+                error: f.error.clone(),
+                found_on: referrers.lookup(target) ?? [],
+            })
+        }
+    }
+
+    let by_title: Map<str, Vec<str>> = Map.new()
+    for p in pages {
+        if p.is_html && !p.title.is_empty() { by_title.push_entry(p.title.clone(), p.url.clone()) }
+    }
+    let duplicates: Vec<DuplicateTitle> = []
+    for title in by_title.keys_view() {
+        let urls = by_title.lookup(title) ?? []
+        if urls.len() > 1 { duplicates.push(DuplicateTitle { title: title.clone(), urls }) }
+    }
+
+    let sitemap = check_sitemap(start, opts, mut results, mut hosts, mut blocked, mut referrers)
+    let robots = match hosts.lookup(site) { .Some(rules) => rules.report, .None => RobotsReport {} }
+    Report {
+        start,
+        max_pages: opts.max_pages,
+        pages,
+        duplicate_titles: duplicates,
+        broken_links: broken,
+        not_crawled: queue.len() - next,
+        external_links: external.len(),
+        sitemap,
+        robots,
+        blocked: [BlockedUrl { url: b.clone(), found_on: referrers.lookup(b) ?? [] } for b in blocked],
+    }
+}
+
+/// Whether `status` is 2xx.
+pub fn is_success(status: u16) -> bool {
+    status >= 200 && status < 300
+}
+
+/// Whether a link to a URL with this outcome is broken: the request failed, the server answered
+/// 4xx or 5xx, or it redirected without saying where. Redirects with a target are followed, not
+/// reported.
+pub fn is_broken(f: Fetch) -> bool {
+    if f.status == 0 || f.status >= 400 { return true }
+    f.status >= 300 && f.status < 400 && f.location.is_empty()
+}
+
+/// Adds `item` to `items` unless it is already there.
+priv fn push_unique(mut items: Vec<str>, move item: str) {
+    if !items.contains(item) { items.push(item) }
+}
+
+/// The robots.txt rules of `url`'s host, fetched the first time the host comes up.
+priv fn rules_for(url: str, mut hosts: Map<str, HostRules>, timeout_ms: u64) -> HostRules needs { http.Client } {
+    let host = host_of(url)
+    if hosts.lookup(host) is .Some(known) { return known }
+    let rules = load_robots(url, timeout_ms)
+    hosts.insert(host, rules.clone())
+    rules
+}
+
+/// Whether robots.txt lets the crawler request `url`. A host whose robots.txt could not be reached
+/// counts as allowed here, and [[fetch]] reports that failure for the URL without a request.
+priv fn may_fetch(url: str, mut hosts: Map<str, HostRules>, timeout_ms: u64) -> bool needs { http.Client } {
+    let rules = rules_for(url, mut hosts, timeout_ms)
+    !rules.unreachable.error.is_empty() || rules.robots.allows(url)
+}
+
+/// Requests `url` with `GET`, or with the [[check]] for links when `link_check`. A host whose
+/// robots.txt could not be reached gets no request: the answer is that failure.
+priv fn fetch(url: str, link_check: bool, mut hosts: Map<str, HostRules>, timeout_ms: u64) -> Fetched needs { http.Client } {
+    let rules = rules_for(url, mut hosts, timeout_ms)
+    if !rules.unreachable.error.is_empty() { return Fetched { fetch: rules.unreachable.clone() } }
+    if link_check { Fetched { fetch: check(url, timeout_ms) } } else { request(url, false, timeout_ms) }
+}
+
+/// Fetches and reads the robots.txt of `url`'s host (RFC 9309 2.3). 2xx gives its rules; 4xx, or
+/// redirects that never end, allow everything; 5xx disallows everything; no response at all makes
+/// the host unreachable.
+priv fn load_robots(url: str, timeout_ms: u64) -> HostRules needs { http.Client } {
+    let .Some(robots_at) = robots_url(url) else { return HostRules {} }
+    let report = RobotsReport { url: robots_at.clone() }
+    let got = request(robots_at, false, timeout_ms)
+    let hops: u64 = 0
+    while hops < MAX_ROBOTS_REDIRECTS && !got.fetch.location.is_empty() {
+        got = request(got.fetch.location, false, timeout_ms)
+        hops += 1
+    }
+    let status = got.fetch.status
+    report.status = status
+    if is_success(status) {
+        let robots = parse_robots(got.body, ROBOTS_AGENT)
+        report.found = true
+        report.rules = robots.rules.len()
+        return HostRules { robots, report }
+    }
+    if status == 0 {
+        report.error = got.fetch.error.clone()
+        return HostRules { report, unreachable: Fetch { error: "robots.txt could not be fetched: ${got.fetch.error}" } }
+    }
+    if status >= 500 {
+        report.error = "robots.txt answered $status, so every path is treated as disallowed"
+        return HostRules { robots: Robots.disallow_all(), report }
+    }
+    HostRules { report }
+}
+
+/// Checks a link the crawler will not parse: `HEAD`, then `GET` when the server refuses `HEAD`.
+priv fn check(url: str, timeout_ms: u64) -> Fetch needs { http.Client } {
+    let head = request(url, true, timeout_ms)
+    let s = head.fetch.status
+    if s == 405 || s == 501 || s == 0 { return request(url, false, timeout_ms).fetch }
+    head.fetch
+}
+
+/// Requests `url` once, without following redirects. Never fails: a failed request is a `Fetch`
+/// with status 0 and its error.
+priv fn request(url: str, head: bool, timeout_ms: u64) -> Fetched needs { http.Client } {
+    let req = new_request(url, head, timeout_ms) catch {
+        e => return Fetched { fetch: Fetch { error: "invalid request header: $e" } },
+    }
+    let resp = http.Client.execute(req) catch {
+        e => return Fetched { fetch: Fetch { error: e.describe() } },
+    }
+    let fetch = Fetch { status: resp.status }
+    if resp.status >= 300 && resp.status < 400 {
+        if resp.header("location") is .Some(loc) {
+            fetch.location = resolve_link(url, loc.trim()) ?? ""
+        }
+    }
+    let content_type = std.text.ascii_lower_str(resp.header("content-type") ?? "")
+    let is_html = content_type.contains("text/html") || content_type.contains("application/xhtml")
+    let body = if head { "" } else { std.text.from_utf8_lossy(resp.bytes()) }
+    Fetched { fetch, is_html, body, x_robots: resp.headers.get_all("x-robots-tag") }
+}
+
+/// A request for `url` with the crawler's limits and user agent.
+priv fn new_request(url: str, head: bool, timeout_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms * 3, idle_ms: timeout_ms }
+    let base = if head { http.ClientRequest.head(url) } else { http.ClientRequest.get(url) }
+    base.with_timeout(timeout).with_max_response_bytes(MAX_BODY_BYTES).with_header("user-agent", USER_AGENT)?
+}
+
+/// Reads `/sitemap.xml` (following a sitemap index one level down) and checks the URLs it lists,
+/// reusing what the crawl already learned about them. URLs robots.txt disallows are added to
+/// `blocked`, with the sitemap as a referrer, instead of being requested.
+priv fn check_sitemap(
+    start: str,
+    opts: Options,
+    mut results: Map<str, Fetch>,
+    mut hosts: Map<str, HostRules>,
+    mut blocked: Vec<str>,
+    mut referrers: Map<str, Vec<str>>,
+) -> SitemapReport needs { http.Client } {
+    let .Some(url) = sitemap_url(start) else { return SitemapReport {} }
+    let report = SitemapReport { url: url.clone() }
+    if !may_fetch(url, mut hosts, opts.timeout_ms) {
+        push_unique(mut blocked, url.clone())
+        report.error = "robots.txt disallows the sitemap"
+        return report
+    }
+    let got = fetch(url, false, mut hosts, opts.timeout_ms)
+    let hops: u64 = 0
+    while hops < MAX_SITEMAP_REDIRECTS && !got.fetch.location.is_empty() {
+        let target = got.fetch.location.clone()
+        if !may_fetch(target, mut hosts, opts.timeout_ms) {
+            push_unique(mut blocked, target.clone())
+            report.error = "the sitemap redirects to $target, which robots.txt disallows"
+            return report
+        }
+        got = fetch(target, false, mut hosts, opts.timeout_ms)
+        hops += 1
+    }
+    report.status = got.fetch.status
+    if got.fetch.status == 404 || got.fetch.status == 410 { return report }
+    if !is_success(got.fetch.status) {
+        report.error = if got.fetch.error.is_empty() { "sitemap answered ${got.fetch.status}" } else { got.fetch.error.clone() }
+        return report
+    }
+    let top = parse_sitemap(got.body) catch {
+        e => {
+            report.error = "sitemap is not valid XML: ${e}"
+            return report
+        },
+    }
+    report.found = true
+    let locs: Vec<str> = []
+    if top.is_index {
+        let children: u64 = 0
+        for child in top.locs {
+            if children >= MAX_CHILD_SITEMAPS { break }
+            children += 1
+            if !may_fetch(child, mut hosts, opts.timeout_ms) {
+                referrers.push_entry(child.clone(), url.clone())
+                push_unique(mut blocked, child.clone())
+                continue
+            }
+            let sub = fetch(child, false, mut hosts, opts.timeout_ms)
+            let parsed: Option<Sitemap> = if is_success(sub.fetch.status) { (try parse_sitemap(sub.body)).ok() } else { .None }
+            if parsed is .Some(m) {
+                for loc in m.locs { locs.push(loc.clone()) }
+            } else {
+                report.failing.push(SitemapFailure { url: child.clone(), status: sub.fetch.status, error: "child sitemap could not be read" })
+            }
+        }
+    } else {
+        locs = top.locs
+    }
+    report.urls_listed = locs.len()
+    for loc in locs {
+        if report.urls_checked >= opts.max_sitemap_urls { break }
+        let known = results.lookup(loc)
+        if known is .None && !may_fetch(loc, mut hosts, opts.timeout_ms) {
+            referrers.push_entry(loc.clone(), url.clone())
+            push_unique(mut blocked, loc.clone())
+            continue
+        }
+        report.urls_checked += 1
+        let f: Fetch = match known { .Some(k) => k, .None => fetch(loc, true, mut hosts, opts.timeout_ms).fetch.clone() }
+        if !is_success(f.status) {
+            report.failing.push(SitemapFailure { url: loc.clone(), status: f.status, error: f.error.clone() })
+        }
+        results.insert(loc.clone(), f)
+    }
+    report
+}
