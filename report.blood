@@ -9,7 +9,7 @@ pub fn to_json(r: Report) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// The report as plain text: pages, broken links, sitemap, then a summary.
+/// The report as plain text: pages, broken links, sitemap, robots.txt, then a summary.
 pub fn to_text(r: Report) -> str {
     let s = "SEO crawl of ${r.start}\n"
     s.push("Crawled ${r.pages.len()} page(s), limit ${r.max_pages}.")
@@ -52,6 +52,24 @@ pub fn to_text(r: Report) -> str {
         s.push("  none found at ${m.url}\n")
     }
 
+    s.push("\nROBOTS.TXT\n")
+    let rb = r.robots
+    if rb.found {
+        s.push("  ${rb.url}: ${rb.rules} rule(s) apply to $ROBOTS_AGENT\n")
+    } else if !rb.error.is_empty() {
+        s.push("  ${rb.url}: ${rb.error}\n")
+    } else {
+        s.push("  none found at ${rb.url}, so every path is allowed\n")
+    }
+    s.push("  ${r.blocked.len()} URL(s) not requested because robots.txt disallows them\n")
+    for b in r.blocked {
+        s.push("  ---  ${b.url}\n")
+        for k in 0..b.found_on.len() {
+            let label = if k == 0 { "found on:" } else { "         " }
+            s.push("       $label ${b.found_on[k]}\n")
+        }
+    }
+
     let no_title: u64 = 0
     let no_description: u64 = 0
     for p in r.pages {
@@ -64,6 +82,7 @@ pub fn to_text(r: Report) -> str {
     s.push("  missing description:  $no_description\n")
     s.push("  broken links:         ${r.broken_links.len()}\n")
     s.push("  failing sitemap URLs: ${m.failing.len()}\n")
+    s.push("  robots.txt blocked:   ${r.blocked.len()}\n")
     s
 }
 

@@ -22,6 +22,8 @@ priv fn sample() -> Report {
             urls_checked: 2,
             failing: [SitemapFailure { url: "https://example.com/retired", status: 410 }],
         },
+        robots: RobotsReport { url: "https://example.com/robots.txt", found: true, status: 200, rules: 2 },
+        blocked: [BlockedUrl { url: "https://example.com/admin", found_on: ["https://example.com/", "https://example.com/sitemap.xml"] }],
     }
 }
 
@@ -34,6 +36,21 @@ test "the text report lists pages, broken links, the sitemap and a summary" {
     assert text.contains("       linked from: https://example.com/\n                    https://example.com/old\n")
     assert text.contains("https://example.com/sitemap.xml: 2 URL(s) listed, 2 checked, 1 failing\n  410  https://example.com/retired\n")
     assert text.contains("  missing title:        0\n  missing description:  1\n  broken links:         1\n")
+}
+
+test "the text report lists what robots.txt blocked and where it was found" {
+    let text = to_text(sample())
+    assert text.contains("ROBOTS.TXT\n  https://example.com/robots.txt: 2 rule(s) apply to blood-seo-crawler\n")
+    assert text.contains("  1 URL(s) not requested because robots.txt disallows them\n  ---  https://example.com/admin\n")
+    assert text.contains("       found on: https://example.com/\n                 https://example.com/sitemap.xml\n")
+    assert text.contains("  robots.txt blocked:   1\n")
+
+    let r = sample()
+    r.blocked = []
+    r.robots = RobotsReport { url: "https://example.com/robots.txt", status: 404 }
+    assert to_text(r).contains("  none found at https://example.com/robots.txt, so every path is allowed\n  0 URL(s) not requested")
+    r.robots.error = "robots.txt answered 503, so every path is treated as disallowed"
+    assert to_text(r).contains("  https://example.com/robots.txt: robots.txt answered 503")
 }
 
 test "a site without a sitemap says so" {
@@ -51,6 +68,8 @@ test "the JSON report round-trips every finding" {
     assert back.pages.len() == 2 && back.pages[0].missing_description && back.pages[1].redirect_to == "https://example.com/new"
     assert back.broken_links[0].found_on == ["https://example.com/", "https://example.com/old"]
     assert back.sitemap.failing[0].status == 410 && back.not_crawled == 5
+    assert back.robots.found && back.robots.rules == 2
+    assert back.blocked[0].url == "https://example.com/admin" && back.blocked[0].found_on.len() == 2
 }
 
 test "the exit status is 1 only when something is broken" {

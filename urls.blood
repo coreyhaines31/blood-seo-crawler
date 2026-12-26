@@ -30,6 +30,11 @@ pub fn host_of(url: str) -> str {
     if parsed.port is .Some(p) { "${parsed.host}:$p" } else { parsed.host.clone() }
 }
 
+/// The `/robots.txt` URL at the root of `url`'s site.
+pub fn robots_url(url: str) -> Option<str> {
+    resolve_link(url, "/robots.txt")
+}
+
 /// The `/sitemap.xml` URL at the root of `start`'s site.
 pub fn sitemap_url(start: str) -> Option<str> {
     resolve_link(start, "/sitemap.xml")
