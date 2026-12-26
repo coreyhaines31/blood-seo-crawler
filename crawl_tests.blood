@@ -1,0 +1,210 @@
+/// End-to-end crawls of a small site served by a real HTTP server on a loopback port.
+///
+/// The crawl starts at `http://localhost:PORT/`. Links to `http://127.0.0.1:PORT/` point at the
+/// same server but count as another host, so external-link checks never leave the machine.
+namespace seo_crawler
+
+/// The fixture site. `port` is where it listens; `sitemap` is whether it serves `/sitemap.xml`.
+priv layer Site(port: u16, sitemap: bool): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/about", 1)?
+        b.add(.Get, "/bare", 2)?
+        b.add(.Get, "/old", 3)?
+        b.add(.Get, "/error", 4)?
+        b.add(.Get, "/ext-ok", 5)?
+        b.add(.Get, "/sitemap.xml", 6)?
+        b.add(.Get, "/deep", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let other_host = "http://127.0.0.1:$port"
+        match req.route_id {
+            0 => page("""
+                <html><head><title>Home</title>
+                <meta name="description" content="The home page">
+                <link rel="canonical" href="http://localhost:$port/">
+                </head><body>
+                <a href="/about">About</a> <a href="/about#team">Team</a>
+                <a href="/missing">Missing</a> <a href="/error">Error</a> <a href="/old">Old</a>
+                <a href="$other_host/ext-ok">Partner</a> <a href="$other_host/ext-gone">Gone partner</a>
+                <a href="mailto:hi@example.com">Mail</a> <a href="#top">Top</a>
+                <a href="bare">Bare</a>
+                </body></html>
+                """),
+            1 => page("""
+                <html><head><title>About us</title></head>
+                <body><a href="/">Home</a> <a href="missing">Missing again</a></body></html>
+                """),
+            2 => page("<html><body><p>No head at all.</p><a href=\"/deep\">Deeper</a></body></html>"),
+            3 => http.Response.empty(301).with_header("location", "/about"),
+            4 => http.Response.text(500, "boom"),
+            5 => http.Response.text(200, "partner"),
+            6 => if sitemap {
+                http.Response.text(200, """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+                      <url><loc>http://localhost:$port/</loc></url>
+                      <url><loc>http://localhost:$port/about</loc></url>
+                      <url><loc>http://localhost:$port/retired</loc></url>
+                      <url><loc>http://localhost:$port/old</loc></url>
+                    </urlset>
+                    """).with_content_type("application/xml")
+            } else {
+                http.Response.text(404, "no sitemap")
+            },
+            _ => page("<title>Deep</title><meta name=description content=Deep>"),
+        }
+    }
+}
+
+/// A 200 HTML response.
+priv fn page(move body: str) -> http.Response {
+    http.Response.text(200, body).with_content_type("text/html; charset=utf-8")
+}
+
+/// Serves the fixture site on a fresh loopback port, crawls it with `max_pages`, and stops the server.
+priv fn crawl_site(sitemap: bool, max_pages: u64) -> Report
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let done = std.sync.Atomic.new<bool>(false)
+    provide { Site(port, sitemap) } {
+        scope {
+            let client: std.tasks.Task<Report, std.tasks.NoError> = fork {
+                defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                provide { http.DnsLookup, http.ClientFetch(config) } {
+                    crawl(Options { start: "http://localhost:$port/", max_pages, timeout_ms: 5_000 })
+                }
+            }
+            let io_failure: Option<std.sys.IoError> = .None
+            let route_error = ""
+            http.serve_on(listener, http.ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, |_ms: u64| -> http.TickAction {
+                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+            }) catch {
+                std.sys.IoError { kind, path } => io_failure = .Some(std.sys.io(kind, path)),
+                conflict => route_error = "$conflict",
+            }
+            let report = std.tasks.Task.join_ok(move client)
+            if io_failure is .Some(e) { fail e }
+            assert route_error == ""
+            report
+        }
+    }
+}
+
+/// The page with `path` on the fixture host, which must exist.
+priv fn page_at(r: Report, path: str) -> PageReport {
+    for p in r.pages {
+        if paths([p.url.clone()]) == [path.clone()] { return p.clone() }
+    }
+    assert false
+    PageReport { url: "", status: 0 }
+}
+
+/// The broken link whose URL ends with `path`, if one was reported.
+priv fn broken_at(r: Report, path: str) -> Option<BrokenLink> {
+    for b in r.broken_links {
+        if b.url.ends_with(path) { return .Some(b.clone()) }
+    }
+    .None
+}
+
+/// Every URL in `urls` with its scheme and host removed.
+priv fn paths(urls: Vec<str>) -> Vec<str> {
+    [(std.url.parse(u) catch { std.Malformed { .. } => return [] }).path.clone() for u in urls]
+}
+
+test "a crawl reports every page's SEO fields and status" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.tasks.PoolTasks,
+    } {
+        let r = crawl_site(true, 100)?
+        // Breadth-first from the home page; the fragment link collapses into /about.
+        let crawled = [p.url.clone() for p in r.pages]
+        assert paths(crawled) == ["/", "/about", "/missing", "/error", "/old", "/bare", "/deep"]
+        assert r.not_crawled == 0
+
+        let home = page_at(r, "/")
+        assert home.status == 200 && home.is_html
+        assert home.title == "Home" && home.description == "The home page"
+        assert host_of(home.canonical).starts_with("localhost") && !home.missing_title && !home.missing_description
+        // About, missing, error, old, two partner links and bare. Mail and #top are not links to check.
+        assert home.links == 7
+
+        let about = page_at(r, "/about")
+        assert about.title == "About us" && !about.missing_title && about.missing_description
+
+        let bare = page_at(r, "/bare")
+        assert bare.missing_title && bare.missing_description && bare.canonical == ""
+
+        let old = page_at(r, "/old")
+        assert old.status == 301 && old.redirect_to.ends_with("/about") && !old.is_html
+        assert !old.missing_title
+
+        assert page_at(r, "/missing").status == 404
+        assert page_at(r, "/error").status == 500
+        assert r.external_links == 2
+    }
+}
+
+test "broken links name the pages that link to them" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.tasks.PoolTasks,
+    } {
+        let r = crawl_site(true, 100)?
+        assert r.broken_links.len() == 3
+
+        let .Some(missing) = broken_at(r, "/missing") else { assert false; return }
+        assert missing.status == 404
+        assert paths(missing.found_on) == ["/", "/about"]
+
+        let .Some(error) = broken_at(r, "/error") else { assert false; return }
+        assert error.status == 500 && paths(error.found_on) == ["/"]
+
+        let .Some(gone) = broken_at(r, "/ext-gone") else { assert false; return }
+        assert gone.status == 404 && host_of(gone.url).starts_with("127.0.0.1")
+
+        // A redirect with a target is followed, and a working external link is not broken.
+        assert broken_at(r, "/old") is .None
+        assert broken_at(r, "/ext-ok") is .None
+    }
+}
+
+test "the sitemap is read and its failing URLs are listed" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.tasks.PoolTasks,
+    } {
+        let r = crawl_site(true, 100)?
+        assert r.sitemap.found && r.sitemap.status == 200 && r.sitemap.error == ""
+        assert r.sitemap.urls_listed == 4 && r.sitemap.urls_checked == 4
+        assert paths([f.url.clone() for f in r.sitemap.failing]) == ["/retired", "/old"]
+        assert [f.status for f in r.sitemap.failing] == [404u16, 301u16]
+
+        let without = crawl_site(false, 100)?
+        assert !without.sitemap.found && without.sitemap.status == 404 && without.sitemap.error == ""
+        assert without.sitemap.failing.is_empty()
+    }
+}
+
+test "the page limit stops the crawl and counts what was left" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.tasks.PoolTasks,
+    } {
+        let r = crawl_site(false, 2)?
+        assert paths([p.url.clone() for p in r.pages]) == ["/", "/about"]
+        // Queued from the home page but never fetched: /missing, /error, /old and /bare.
+        assert r.not_crawled == 4
+        // Unfetched pages are not reported as broken; the external link was still checked.
+        assert broken_at(r, "/missing") is .None
+        assert broken_at(r, "/ext-gone") is .Some(_)
+    }
+}
