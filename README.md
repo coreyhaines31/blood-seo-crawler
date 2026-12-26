@@ -156,3 +156,4 @@ MIT. See [LICENSE](LICENSE).
 ## Acting on the findings
 
 This crawler reports SEO problems. For help acting on them, [Marketing Skills](https://marketing-skills.com) by Corey Haines includes SEO skills for agents.
+[Magister](https://magistermarketing.com/) is a marketing agent platform that gives AI agents marketing context and tools.
