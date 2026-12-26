@@ -1,0 +1,61 @@
+namespace seo_crawler
+
+test "the crawler's own group wins over the * group" {
+    let r = parse_robots("""
+        # Everyone stays out of /private
+        User-agent: *
+        Disallow: /private
+
+        User-agent: Googlebot
+        User-agent: Blood-SEO-Crawler/0.1
+        Disallow: /drafts/   # only us and Google
+        """, ROBOTS_AGENT)
+    assert !r.allows("https://example.com/drafts/one")
+    // The * group does not apply once a group names the crawler.
+    assert r.allows("https://example.com/private")
+    assert r.allows("https://example.com/drafts")
+
+    let other = parse_robots("User-agent: *\nDisallow: /private\n\nUser-agent: Googlebot\nDisallow: /drafts/\n", ROBOTS_AGENT)
+    assert !other.allows("https://example.com/private/x")
+    assert other.allows("https://example.com/drafts/one")
+}
+
+test "the longest matching rule decides and Allow wins a tie" {
+    let r = parse_robots("""
+        User-agent: *
+        Disallow: /shop
+        Allow: /shop/public
+        Disallow: /a
+        Allow: /a
+        """, ROBOTS_AGENT)
+    assert !r.allows("https://example.com/shop/cart")
+    assert !r.allows("https://example.com/shopping")
+    assert r.allows("https://example.com/shop/public/item")
+    assert r.allows("https://example.com/a/b")
+    assert r.allows("https://example.com/")
+}
+
+test "wildcards, end anchors and query strings" {
+    let r = parse_robots("""
+        user-agent: *
+        disallow: /*.pdf$
+        disallow: /search?
+        disallow: /*/edit
+        """, ROBOTS_AGENT)
+    assert !r.allows("https://example.com/files/report.pdf")
+    assert r.allows("https://example.com/files/report.pdf?download=1")
+    assert !r.allows("https://example.com/search?q=shoes")
+    assert r.allows("https://example.com/search")
+    assert !r.allows("https://example.com/posts/7/edit")
+    assert r.allows("https://example.com/edit")
+}
+
+test "an empty Disallow, an unknown file and robots.txt itself are allowed" {
+    let empty = parse_robots("User-agent: *\nDisallow:\n", ROBOTS_AGENT)
+    assert empty.rules.is_empty() && empty.allows("https://example.com/anything")
+    assert parse_robots("<html>not robots</html>", ROBOTS_AGENT).allows("https://example.com/x")
+
+    let all = Robots.disallow_all()
+    assert !all.allows("https://example.com/")
+    assert all.allows("https://example.com/robots.txt")
+}
