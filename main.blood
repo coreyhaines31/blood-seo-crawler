@@ -1,7 +1,7 @@
 /// The `seo_crawler` command: parse arguments, crawl, print the report.
 namespace seo_crawler
 
-/// Crawl one website and report titles, descriptions, canonicals, broken links and sitemap problems.
+/// Crawl one website, respecting robots.txt, and report titles, descriptions, canonicals, h1s, noindex pages, broken links and sitemap problems.
 @derive(cli.Command)
 @cli.Command(name: "seo_crawler", version: "0.1.0", after_help: "Exit status: 0 when nothing is broken, 1 when links or sitemap URLs fail, 2 for bad arguments.")
 pub struct Args {
