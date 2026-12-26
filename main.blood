@@ -1,0 +1,73 @@
+/// The `seo_crawler` command: parse arguments, crawl, print the report.
+namespace seo_crawler
+
+/// Crawl one website and report titles, descriptions, canonicals, broken links and sitemap problems.
+@derive(cli.Command)
+@cli.Command(name: "seo_crawler", version: "0.1.0", after_help: "Exit status: 0 when nothing is broken, 1 when links or sitemap URLs fail, 2 for bad arguments.")
+pub struct Args {
+    @cli.Command(positional: true, help: "Where to start, such as https://example.com/. Only pages on this host are crawled.")
+    url: str,
+    @cli.Command(help: "Stop after fetching this many pages")
+    max_pages: u64 = 100,
+    @cli.Command(help: "Print the report as JSON")
+    json: bool = false,
+    @cli.Command(help: "Do not request links to other hosts")
+    no_external: bool = false,
+    @cli.Command(help: "Check at most this many sitemap URLs")
+    max_sitemap_urls: u64 = 500,
+    @cli.Command(help: "Time limit for each phase of a request, in milliseconds")
+    timeout_ms: u64 = 10_000,
+}
+
+/// The crawl options for `args`, or why they are unusable. A URL without a scheme gets `https://`.
+pub fn options_from(args: Args) -> Result<Options, str> {
+    let raw = args.url.trim()
+    let url = if raw.contains("://") { raw.clone() } else { "https://$raw" }
+    let .Some(start) = resolve_link(url, url) else {
+        return .Err("not an http or https URL: ${args.url}")
+    }
+    if args.max_pages == 0 { return .Err("--max-pages must be at least 1") }
+    .Ok(Options {
+        start,
+        max_pages: args.max_pages,
+        check_external: !args.no_external,
+        max_sitemap_urls: args.max_sitemap_urls,
+        timeout_ms: args.timeout_ms,
+    })
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = cli.parse<Args>(std.os.args()) catch {
+        u => return cli.report(u),
+    }
+    let opts = match options_from(args) {
+        .Ok(o) => o,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("seo_crawler: $why")
+            return 2
+        },
+    }
+    // The person running the crawler picks the site, so plain HTTP and private addresses
+    // (staging servers, localhost) are allowed.
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let report = provide { http.DnsLookup, http.ClientFetch(config) } { crawl(opts) }
+    let out = if args.json { to_json(report) } else { to_text(report) }
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    exit_status(report)
+}
+
+test "arguments become crawl options" {
+    let args = cli.parse<Args>(["--max-pages", "7", "--no-external", "--json", "example.com/blog#x"])?
+    assert args.json
+    let .Ok(opts) = options_from(args) else { assert false; return }
+    assert opts.start == "https://example.com/blog" && opts.max_pages == 7 && !opts.check_external
+    assert opts.max_sitemap_urls == 500 && opts.timeout_ms == 10_000
+}
+
+test "unusable arguments are refused" {
+    assert options_from(cli.parse<Args>(["ftp://example.com/"])?) is .Err(_)
+    assert options_from(cli.parse<Args>(["--max-pages", "0", "https://example.com/"])?) is .Err(_)
+    assert (try cli.parse<Args>([])).is_err()
+}
