@@ -1,0 +1,45 @@
+/// Reads the URLs out of a sitemap or a sitemap index (https://www.sitemaps.org/protocol.html).
+namespace seo_crawler
+
+/// The `<loc>` values of one sitemap file.
+pub struct Sitemap {
+    /// True for a `<sitemapindex>`, whose `locs` are other sitemaps rather than pages.
+    pub is_index: bool = false,
+    pub locs: Vec<str> = [],
+}
+
+/// Parses `src` as sitemap XML. Fails when it is not well-formed XML.
+pub fn parse_sitemap(src: str) -> Sitemap fails { xml.Error } {
+    let out = Sitemap {}
+    let s = xml.Scanner.new()
+    s.push(src)
+    s.finish()
+    let in_loc = false
+    let loc = ""
+    loop {
+        match s.next()? {
+            .Token { token } => {
+                let buf = s.buffer()
+                if token.kind is .StartTag {
+                    if token.named(buf, "sitemapindex") { out.is_index = true }
+                    if token.named(buf, "loc") {
+                        in_loc = true
+                        loc = ""
+                    }
+                } else if token.kind is .EndTag {
+                    if in_loc && token.named(buf, "loc") {
+                        let trimmed = loc.trim()
+                        if !trimmed.is_empty() { out.locs.push(trimmed) }
+                        in_loc = false
+                    }
+                } else if in_loc && token.kind is .Text {
+                    loc.push(xml.decode(token.content(buf)))
+                } else if in_loc && token.kind is .Cdata {
+                    loc.push(std.text.from_utf8_lossy(token.content(buf)))
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    out
+}

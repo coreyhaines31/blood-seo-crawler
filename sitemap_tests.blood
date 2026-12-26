@@ -1,0 +1,30 @@
+namespace seo_crawler
+
+test "reads page URLs from a urlset" {
+    let map = parse_sitemap("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc> https://example.com/ </loc><lastmod>2026-01-01</lastmod></url>
+          <url><loc>https://example.com/a?x=1&amp;y=2</loc></url>
+          <url><loc><![CDATA[https://example.com/b]]></loc></url>
+          <url><loc></loc></url>
+        </urlset>
+        """)?
+    assert !map.is_index
+    assert map.locs == ["https://example.com/", "https://example.com/a?x=1&y=2", "https://example.com/b"]
+}
+
+test "recognizes a sitemap index" {
+    let map = parse_sitemap("""
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>https://example.com/sitemap-posts.xml</loc></sitemap>
+        </sitemapindex>
+        """)?
+    assert map.is_index
+    assert map.locs == ["https://example.com/sitemap-posts.xml"]
+}
+
+test "rejects text that is not XML" {
+    let bad = try parse_sitemap("<urlset><url><loc>x</loc></url")
+    assert bad.is_err()
+}
