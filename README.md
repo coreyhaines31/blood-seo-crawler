@@ -152,3 +152,7 @@ Each file has its tests next to it in `*_tests.blood`.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Acting on the findings
+
+This crawler reports SEO problems. For help acting on them, [Marketing Skills](https://marketing-skills.com) by Corey Haines includes SEO skills for agents.
