@@ -9,6 +9,7 @@ priv fn sample() -> Report {
             PageReport { url: "https://example.com/", status: 200, is_html: true, title: "Home", description: "", missing_description: true, missing_h1: true, noindex: true, noindex_via: "robots meta", links: 3 },
             PageReport { url: "https://example.com/old", status: 301, redirect_to: "https://example.com/new" },
         ],
+        duplicate_titles: [DuplicateTitle { title: "Home", urls: ["https://example.com/", "https://example.com/home"] }],
         broken_links: [
             BrokenLink { url: "https://partner.example/gone", status: 0, error: "connection refused", found_on: ["https://example.com/", "https://example.com/old"] },
         ],
@@ -35,7 +36,7 @@ test "the text report lists pages, broken links, the sitemap and a summary" {
     assert text.contains("  ERR  https://partner.example/gone\n       error: connection refused\n")
     assert text.contains("       linked from: https://example.com/\n                    https://example.com/old\n")
     assert text.contains("https://example.com/sitemap.xml: 2 URL(s) listed, 2 checked, 1 failing\n  410  https://example.com/retired\n")
-    assert text.contains("  missing title:        0\n  missing description:  1\n  missing h1:           1\n  noindex pages:        1\n  broken links:         1\n")
+    assert text.contains("  missing title:        0\n  missing description:  1\n  missing h1:           1\n  noindex pages:        1\n  duplicate titles:     1\n  broken links:         1\n")
 }
 
 test "the text report lists what robots.txt blocked and where it was found" {
@@ -44,6 +45,15 @@ test "the text report lists what robots.txt blocked and where it was found" {
     assert text.contains("  1 URL(s) not requested because robots.txt disallows them\n  ---  https://example.com/admin\n")
     assert text.contains("       found on: https://example.com/\n                 https://example.com/sitemap.xml\n")
     assert text.contains("  robots.txt blocked:   1\n")
+}
+
+test "the text report lists duplicate titles with their pages" {
+    let text = to_text(sample())
+    assert text.contains("DUPLICATE TITLES (1)\n  \"Home\" on 2 pages\n       https://example.com/\n       https://example.com/home\n")
+    assert text.contains("  duplicate titles:     1\n")
+    let r = sample()
+    r.duplicate_titles = []
+    assert to_text(r).contains("DUPLICATE TITLES (0)\n  none\n")
 
     let r = sample()
     r.blocked = []
@@ -70,6 +80,7 @@ test "the JSON report round-trips every finding" {
     assert back.broken_links[0].found_on == ["https://example.com/", "https://example.com/old"]
     assert back.sitemap.failing[0].status == 410 && back.not_crawled == 5
     assert back.robots.found && back.robots.rules == 2
+    assert back.duplicate_titles[0].urls.len() == 2
     assert back.blocked[0].url == "https://example.com/admin" && back.blocked[0].found_on.len() == 2
 }
 

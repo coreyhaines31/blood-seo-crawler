@@ -73,7 +73,7 @@ priv layer Site(port: u16, sitemap: bool, robots: u16, dead_port: u16): http.App
             } else {
                 http.Response.text(robots, "no robots.txt")
             },
-            _ => page("<title>Deep</title><meta name=description content=Deep><meta name=robots content=noindex><h1>Deep</h1>")
+            _ => page("<title>About us</title><meta name=description content=Deep><meta name=robots content=noindex><h1>Deep</h1>")
                 .with_header("x-robots-tag", "noindex"),
         }
     }
@@ -198,6 +198,19 @@ test "pages without an h1 and pages marked noindex are flagged" {
         assert deep.noindex && deep.noindex_via == "robots meta and X-Robots-Tag"
         // A failed page is not indexable anyway, so its header is not reported.
         assert !page_at(r, "/error").noindex
+    }
+}
+
+test "titles shared by several pages are listed once with every page" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.tasks.PoolTasks,
+    } {
+        let r = crawl_site(false, 200, 100)?
+        // Home is unique, and /bare has no title, so neither is a duplicate.
+        assert r.duplicate_titles.len() == 1
+        assert r.duplicate_titles[0].title == "About us"
+        assert paths(r.duplicate_titles[0].urls) == ["/about", "/deep"]
     }
 }
 

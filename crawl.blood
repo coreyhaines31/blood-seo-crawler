@@ -99,6 +99,14 @@ pub struct SitemapReport {
     pub failing: Vec<SitemapFailure> = [],
 }
 
+/// A title that more than one crawled page uses.
+@derive(std.Json)
+pub struct DuplicateTitle {
+    pub title: str,
+    /// The pages with this title, in the order they were crawled.
+    pub urls: Vec<str>,
+}
+
 /// What happened when the crawler read the start host's `/robots.txt`.
 @derive(std.Json)
 pub struct RobotsReport {
@@ -126,6 +134,8 @@ pub struct Report {
     pub start: str,
     pub max_pages: u64,
     pub pages: Vec<PageReport>,
+    /// Titles shared by two or more successful HTML pages, in the order first crawled.
+    pub duplicate_titles: Vec<DuplicateTitle> = [],
     pub broken_links: Vec<BrokenLink>,
     /// Pages on the host that were linked but not fetched because the page limit was reached.
     pub not_crawled: u64,
@@ -240,12 +250,23 @@ pub fn crawl(opts: Options) -> Report needs { http.Client } {
         }
     }
 
+    let by_title: Map<str, Vec<str>> = Map.new()
+    for p in pages {
+        if p.is_html && !p.title.is_empty() { by_title.push_entry(p.title.clone(), p.url.clone()) }
+    }
+    let duplicates: Vec<DuplicateTitle> = []
+    for title in by_title.keys_view() {
+        let urls = by_title.lookup(title) ?? []
+        if urls.len() > 1 { duplicates.push(DuplicateTitle { title: title.clone(), urls }) }
+    }
+
     let sitemap = check_sitemap(start, opts, mut results, mut hosts, mut blocked, mut referrers)
     let robots = match hosts.lookup(site) { .Some(rules) => rules.report, .None => RobotsReport {} }
     Report {
         start,
         max_pages: opts.max_pages,
         pages,
+        duplicate_titles: duplicates,
         broken_links: broken,
         not_crawled: queue.len() - next,
         external_links: external.len(),

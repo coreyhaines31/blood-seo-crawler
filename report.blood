@@ -9,7 +9,8 @@ pub fn to_json(r: Report) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// The report as plain text: pages, broken links, sitemap, robots.txt, then a summary.
+/// The report as plain text: pages, duplicate titles, broken links, sitemap, robots.txt, then a
+/// summary.
 pub fn to_text(r: Report) -> str {
     let s = "SEO crawl of ${r.start}\n"
     s.push("Crawled ${r.pages.len()} page(s), limit ${r.max_pages}.")
@@ -27,6 +28,13 @@ pub fn to_text(r: Report) -> str {
             if p.missing_h1 { s.push("       h1: MISSING\n") }
         }
         if p.noindex { s.push("       noindex: via ${p.noindex_via}\n") }
+    }
+
+    s.push("\nDUPLICATE TITLES (${r.duplicate_titles.len()})\n")
+    if r.duplicate_titles.is_empty() { s.push("  none\n") }
+    for d in r.duplicate_titles {
+        s.push("  \"${d.title}\" on ${d.urls.len()} pages\n")
+        for u in d.urls { s.push("       $u\n") }
     }
 
     s.push("\nBROKEN LINKS (${r.broken_links.len()})\n")
@@ -88,6 +96,7 @@ pub fn to_text(r: Report) -> str {
     s.push("  missing description:  $no_description\n")
     s.push("  missing h1:           $no_h1\n")
     s.push("  noindex pages:        $noindex\n")
+    s.push("  duplicate titles:     ${r.duplicate_titles.len()}\n")
     s.push("  broken links:         ${r.broken_links.len()}\n")
     s.push("  failing sitemap URLs: ${m.failing.len()}\n")
     s.push("  robots.txt blocked:   ${r.blocked.len()}\n")
