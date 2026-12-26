@@ -89,6 +89,35 @@ pub fn Robots.allows(r: Robots, url: str) -> bool {
     allowed
 }
 
+/// Whether a comma-separated list of robots directives, such as `noindex, follow`, contains
+/// `noindex` or `none`.
+pub fn has_noindex(directives: str) -> bool {
+    for part in std.text.ascii_lower_str(directives).split(",") {
+        let d = part.trim()
+        if d == "noindex" || d == "none" { return true }
+    }
+    false
+}
+
+/// Whether any `X-Robots-Tag` header value marks the response noindex for the crawler named
+/// `agent`. A value such as `googlebot: noindex` applies only to the agent it names.
+pub fn header_noindex(values: Vec<str>, agent: str) -> bool {
+    for raw in values {
+        let value = std.text.ascii_lower_str(raw)
+        let colon = value.find(":") ?? value.len()
+        let prefix = value[..colon].trim()
+        // `unavailable_after: date` and `max-snippet: 0` are directives, not agent names.
+        let is_directive = prefix == "unavailable_after" || prefix.starts_with("max-")
+        let names_agent = colon < value.len() && !prefix.is_empty() && !prefix.contains(",") && !is_directive
+        if names_agent {
+            if prefix == agent && has_noindex(value[colon + 1..]) { return true }
+        } else if has_noindex(value) {
+            return true
+        }
+    }
+    false
+}
+
 /// Whether `pattern` matches the start of `path`, where `*` matches any run of bytes and a final
 /// `$` makes the pattern match the whole path.
 priv fn pattern_matches(pattern: str, path: str) -> bool {

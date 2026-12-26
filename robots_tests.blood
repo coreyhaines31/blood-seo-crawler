@@ -59,3 +59,14 @@ test "an empty Disallow, an unknown file and robots.txt itself are allowed" {
     assert !all.allows("https://example.com/")
     assert all.allows("https://example.com/robots.txt")
 }
+
+test "X-Robots-Tag values mark a response noindex unless they name another crawler" {
+    assert header_noindex(["noindex"], ROBOTS_AGENT)
+    assert header_noindex(["nofollow", "NONE"], ROBOTS_AGENT)
+    assert header_noindex(["Blood-SEO-Crawler: noindex"], ROBOTS_AGENT)
+    assert header_noindex(["noindex, unavailable_after: 2027-01-01"], ROBOTS_AGENT)
+    assert !header_noindex(["googlebot: noindex"], ROBOTS_AGENT)
+    assert !header_noindex(["unavailable_after: 2027-01-01", "max-snippet: 0"], ROBOTS_AGENT)
+    assert !header_noindex(["nofollow, noarchive"], ROBOTS_AGENT)
+    assert !header_noindex([], ROBOTS_AGENT)
+}

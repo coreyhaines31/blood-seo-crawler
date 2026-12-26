@@ -57,6 +57,12 @@ pub struct PageReport {
     pub canonical: str = "",
     pub missing_title: bool = false,
     pub missing_description: bool = false,
+    /// Whether a successful HTML page has no `<h1>`.
+    pub missing_h1: bool = false,
+    /// Whether a successful page asks search engines not to index it.
+    pub noindex: bool = false,
+    /// Where `noindex` came from: `robots meta`, `X-Robots-Tag`, or both joined by `and`.
+    pub noindex_via: str = "",
     /// How many distinct crawlable links the page has.
     pub links: u64 = 0,
 }
@@ -136,6 +142,8 @@ priv struct Fetched {
     fetch: Fetch,
     is_html: bool = false,
     body: str = "",
+    /// Every `X-Robots-Tag` header value.
+    x_robots: Vec<str> = [],
 }
 
 /// What one host's robots.txt allows.
@@ -177,10 +185,13 @@ pub fn crawl(opts: Options) -> Report needs { http.Client } {
             is_html: got.is_html && is_success(got.fetch.status),
         }
         let targets: Vec<str> = []
+        let via: Vec<str> = []
         if page.is_html {
             let meta = parse_html(got.body)
             page.missing_title = meta.title.is_empty()
             page.missing_description = meta.description.is_empty()
+            page.missing_h1 = !meta.has_h1
+            if meta.noindex { via.push("robots meta") }
             page.title = meta.title
             page.description = meta.description
             page.canonical = meta.canonical
@@ -189,6 +200,9 @@ pub fn crawl(opts: Options) -> Report needs { http.Client } {
             }
             page.links = targets.len()
         }
+        if is_success(got.fetch.status) && header_noindex(got.x_robots, ROBOTS_AGENT) { via.push("X-Robots-Tag") }
+        page.noindex = !via.is_empty()
+        page.noindex_via = std.text.join(via, " and ")
         if !got.fetch.location.is_empty() { push_unique(mut targets, got.fetch.location.clone()) }
         for t in targets {
             referrers.push_entry(t.clone(), url.clone())
@@ -340,7 +354,7 @@ priv fn request(url: str, head: bool, timeout_ms: u64) -> Fetched needs { http.C
     let content_type = std.text.ascii_lower_str(resp.header("content-type") ?? "")
     let is_html = content_type.contains("text/html") || content_type.contains("application/xhtml")
     let body = if head { "" } else { std.text.from_utf8_lossy(resp.bytes()) }
-    Fetched { fetch, is_html, body }
+    Fetched { fetch, is_html, body, x_robots: resp.headers.get_all("x-robots-tag") }
 }
 
 /// A request for `url` with the crawler's limits and user agent.

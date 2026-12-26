@@ -24,7 +24,9 @@ pub fn to_text(r: Report) -> str {
             s.push("       title: ${or_missing(p.title)}\n")
             s.push("       description: ${or_missing(p.description)}\n")
             if !p.canonical.is_empty() { s.push("       canonical: ${p.canonical}\n") }
+            if p.missing_h1 { s.push("       h1: MISSING\n") }
         }
+        if p.noindex { s.push("       noindex: via ${p.noindex_via}\n") }
     }
 
     s.push("\nBROKEN LINKS (${r.broken_links.len()})\n")
@@ -72,14 +74,20 @@ pub fn to_text(r: Report) -> str {
 
     let no_title: u64 = 0
     let no_description: u64 = 0
+    let no_h1: u64 = 0
+    let noindex: u64 = 0
     for p in r.pages {
         if p.missing_title { no_title += 1 }
         if p.missing_description { no_description += 1 }
+        if p.missing_h1 { no_h1 += 1 }
+        if p.noindex { noindex += 1 }
     }
     s.push("\nSUMMARY\n")
     s.push("  pages crawled:        ${r.pages.len()}\n")
     s.push("  missing title:        $no_title\n")
     s.push("  missing description:  $no_description\n")
+    s.push("  missing h1:           $no_h1\n")
+    s.push("  noindex pages:        $noindex\n")
     s.push("  broken links:         ${r.broken_links.len()}\n")
     s.push("  failing sitemap URLs: ${m.failing.len()}\n")
     s.push("  robots.txt blocked:   ${r.blocked.len()}\n")

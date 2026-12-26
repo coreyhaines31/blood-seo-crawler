@@ -28,7 +28,7 @@ priv layer Site(port: u16, sitemap: bool, robots: u16, dead_port: u16): http.App
                 <html><head><title>Home</title>
                 <meta name="description" content="The home page">
                 <link rel="canonical" href="http://localhost:$port/">
-                </head><body>
+                </head><body><h1>Welcome</h1>
                 <a href="/about">About</a> <a href="/about#team">Team</a>
                 <a href="/missing">Missing</a> <a href="/error">Error</a> <a href="/old">Old</a>
                 <a href="$other_host/ext-ok">Partner</a> <a href="$other_host/ext-gone">Gone partner</a>
@@ -41,10 +41,11 @@ priv layer Site(port: u16, sitemap: bool, robots: u16, dead_port: u16): http.App
             1 => page("""
                 <html><head><title>About us</title></head>
                 <body><a href="/">Home</a> <a href="missing">Missing again</a></body></html>
-                """),
-            2 => page("<html><body><p>No head at all.</p><a href=\"/deep\">Deeper</a></body></html>"),
+                """).with_header("x-robots-tag", "googlebot: noindex"),
+            2 => page("<html><body><p>No head at all.</p><a href=\"/deep\">Deeper</a></body></html>")
+                .with_header("x-robots-tag", "blood-seo-crawler: noindex"),
             3 => http.Response.empty(301).with_header("location", "/about"),
-            4 => http.Response.text(500, "boom"),
+            4 => http.Response.text(500, "boom").with_header("x-robots-tag", "noindex"),
             5 => http.Response.text(200, "partner"),
             6 => if sitemap {
                 http.Response.text(200, """
@@ -72,7 +73,8 @@ priv layer Site(port: u16, sitemap: bool, robots: u16, dead_port: u16): http.App
             } else {
                 http.Response.text(robots, "no robots.txt")
             },
-            _ => page("<title>Deep</title><meta name=description content=Deep>"),
+            _ => page("<title>Deep</title><meta name=description content=Deep><meta name=robots content=noindex><h1>Deep</h1>")
+                .with_header("x-robots-tag", "noindex"),
         }
     }
 }
@@ -173,6 +175,29 @@ test "a crawl reports every page's SEO fields and status" {
         assert page_at(r, "/missing").status == 404
         assert page_at(r, "/error").status == 500
         assert r.external_links == 4
+    }
+}
+
+test "pages without an h1 and pages marked noindex are flagged" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.tasks.PoolTasks,
+    } {
+        let r = crawl_site(false, 200, 100)?
+        assert !page_at(r, "/").missing_h1 && !page_at(r, "/deep").missing_h1
+        assert page_at(r, "/about").missing_h1 && page_at(r, "/bare").missing_h1
+        // Only successful HTML pages are checked for an h1.
+        assert !page_at(r, "/missing").missing_h1 && !page_at(r, "/old").missing_h1
+
+        assert !page_at(r, "/").noindex
+        // A header for another crawler does not count.
+        assert !page_at(r, "/about").noindex
+        let bare = page_at(r, "/bare")
+        assert bare.noindex && bare.noindex_via == "X-Robots-Tag"
+        let deep = page_at(r, "/deep")
+        assert deep.noindex && deep.noindex_via == "robots meta and X-Robots-Tag"
+        // A failed page is not indexable anyway, so its header is not reported.
+        assert !page_at(r, "/error").noindex
     }
 }
 

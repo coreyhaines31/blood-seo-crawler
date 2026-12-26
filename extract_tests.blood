@@ -53,3 +53,18 @@ test "survives truncated markup" {
     assert parse_html("<").links.is_empty()
     assert parse_html("<!-- never closed <a href=\"/x\">").links.is_empty()
 }
+
+test "finds an h1 anywhere in the body, but not in comments or scripts" {
+    assert parse_html("<body><header><H1 class=\"hero\">Hi</H1></header></body>").has_h1
+    assert !parse_html("<h2>Only h2</h2><!-- <h1>old</h1> --><script>'<h1>'</script><h10>").has_h1
+}
+
+test "robots meta tags that say noindex or none mark the page noindex" {
+    assert parse_html("<meta name=\"robots\" content=\"index, NoIndex , follow\">").noindex
+    assert parse_html("<meta name=ROBOTS content=none>").noindex
+    assert parse_html("<meta name=\"blood-seo-crawler\" content=\"noindex\">").noindex
+    // Tags for other crawlers, other directives and other meta names do not count.
+    assert !parse_html("<meta name=\"googlebot\" content=\"noindex\">").noindex
+    assert !parse_html("<meta name=\"robots\" content=\"nofollow, noarchive\">").noindex
+    assert !parse_html("<meta name=\"description\" content=\"noindex\">").noindex
+}

@@ -6,7 +6,7 @@ priv fn sample() -> Report {
         start: "https://example.com/",
         max_pages: 2,
         pages: [
-            PageReport { url: "https://example.com/", status: 200, is_html: true, title: "Home", description: "", missing_description: true, links: 3 },
+            PageReport { url: "https://example.com/", status: 200, is_html: true, title: "Home", description: "", missing_description: true, missing_h1: true, noindex: true, noindex_via: "robots meta", links: 3 },
             PageReport { url: "https://example.com/old", status: 301, redirect_to: "https://example.com/new" },
         ],
         broken_links: [
@@ -30,12 +30,12 @@ priv fn sample() -> Report {
 test "the text report lists pages, broken links, the sitemap and a summary" {
     let text = to_text(sample())
     assert text.contains("Crawled 2 page(s), limit 2. 5 more linked page(s) were not crawled")
-    assert text.contains("  200  https://example.com/\n       title: Home\n       description: MISSING\n")
+    assert text.contains("  200  https://example.com/\n       title: Home\n       description: MISSING\n       h1: MISSING\n       noindex: via robots meta\n")
     assert text.contains("  301  https://example.com/old -> https://example.com/new\n")
     assert text.contains("  ERR  https://partner.example/gone\n       error: connection refused\n")
     assert text.contains("       linked from: https://example.com/\n                    https://example.com/old\n")
     assert text.contains("https://example.com/sitemap.xml: 2 URL(s) listed, 2 checked, 1 failing\n  410  https://example.com/retired\n")
-    assert text.contains("  missing title:        0\n  missing description:  1\n  broken links:         1\n")
+    assert text.contains("  missing title:        0\n  missing description:  1\n  missing h1:           1\n  noindex pages:        1\n  broken links:         1\n")
 }
 
 test "the text report lists what robots.txt blocked and where it was found" {
@@ -65,7 +65,8 @@ test "the JSON report round-trips every finding" {
     let json = to_json(sample())
     assert json.ends_with("}\n")
     let back = std.json.decode<Report>(json)?
-    assert back.pages.len() == 2 && back.pages[0].missing_description && back.pages[1].redirect_to == "https://example.com/new"
+    assert back.pages.len() == 2 && back.pages[0].missing_description && back.pages[0].missing_h1
+    assert back.pages[0].noindex && back.pages[0].noindex_via == "robots meta" && back.pages[1].redirect_to == "https://example.com/new"
     assert back.broken_links[0].found_on == ["https://example.com/", "https://example.com/old"]
     assert back.sitemap.failing[0].status == 410 && back.not_crawled == 5
     assert back.robots.found && back.robots.rules == 2

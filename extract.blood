@@ -1,8 +1,8 @@
 /// Reads the SEO fields and links out of one HTML page.
 ///
 /// This is a tag scanner, not a full HTML parser: it finds `<title>`, `<meta name="description">`,
-/// `<link rel="canonical">` and `<a href>` the way browsers tokenize them, skips comments, `<script>`
-/// and `<style>` bodies, and ignores everything else.
+/// `<meta name="robots">`, `<link rel="canonical">`, `<h1>` and `<a href>` the way browsers tokenize
+/// them, skips comments, `<script>` and `<style>` bodies, and ignores everything else.
 namespace seo_crawler
 
 /// What the crawler reads from one HTML page. Empty strings mean the page did not have the field.
@@ -10,6 +10,10 @@ pub struct PageMeta {
     pub title: str = "",
     pub description: str = "",
     pub canonical: str = "",
+    /// Whether the page has an `<h1>` element.
+    pub has_h1: bool = false,
+    /// Whether a `<meta name="robots">` (or one named for the crawler) says `noindex` or `none`.
+    pub noindex: bool = false,
     /// `href` values of `<a>` elements in document order, entity-decoded and not yet resolved.
     pub links: Vec<str> = [],
 }
@@ -59,6 +63,7 @@ pub fn parse_html(src: str) -> PageMeta {
             i = text_end
             continue
         }
+        if name == "h1" { meta.has_h1 = true }
         if name == "a" || name == "meta" || name == "link" {
             let attrs = parse_attrs(src, low, name_end, tag_end)
             if name == "a" {
@@ -67,10 +72,13 @@ pub fn parse_html(src: str) -> PageMeta {
                     if !h.is_empty() { meta.links.push(h) }
                 }
             } else if name == "meta" {
-                let is_description = std.text.eq_ignore_ascii_case((attr_value(attrs, "name") ?? "").trim(), "description")
-                if is_description && !seen_description {
+                let meta_name = std.text.ascii_lower_str((attr_value(attrs, "name") ?? "").trim())
+                if meta_name == "description" && !seen_description {
                     meta.description = clean_text(attr_value(attrs, "content") ?? "")
                     seen_description = true
+                }
+                if (meta_name == "robots" || meta_name == ROBOTS_AGENT) && has_noindex(attr_value(attrs, "content") ?? "") {
+                    meta.noindex = true
                 }
             } else if !seen_canonical && has_token(attr_value(attrs, "rel") ?? "", "canonical") {
                 if attr_value(attrs, "href") is .Some(href) {
